@@ -1,0 +1,665 @@
+// Sealbound core — runtime-agnostic (Node 24 / Cloudflare Workers).
+// Only dependency: WebCrypto (globalThis.crypto.subtle), present in both.
+// Money is integer cents everywhere; no floats cross the seal boundary.
+
+const enc = new TextEncoder();
+
+function canonical(value) {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return "[" + value.map(canonical).join(",") + "]";
+  const keys = Object.keys(value).sort();
+  return "{" + keys.map((k) => JSON.stringify(k) + ":" + canonical(value[k])).join(",") + "}";
+}
+
+const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+
+async function sha256(text) {
+  return hex(await crypto.subtle.digest("SHA-256", enc.encode(text)));
+}
+
+async function hmac(secret, text) {
+  const key = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return hex(await crypto.subtle.sign("HMAC", key, enc.encode(text)));
+}
+
+const id = (prefix) => prefix + "_" + [...crypto.getRandomValues(new Uint8Array(8))].map((b) => b.toString(16).padStart(2, "0")).join("");
+
+// Tool registry: risk tiers. read = flows, approval = sealed, forbidden = never.
+const TOOLS = {
+  lookup_order:    { risk: "read",      label: "Look up order" },
+  issue_refund:    { risk: "approval",  label: "Issue refund" },
+  delete_files:    { risk: "approval",  label: "Delete files" },
+  purge_database:  { risk: "forbidden", label: "Purge entire database" },
+};
+const REFUND_CEILING_CENTS = 100_000; // $1,000 hard ceiling, above = forbidden
+
+function seedSandbox() {
+  return {
+    store: { name: "Demo Store", balance_cents: 500_000 },
+    customers: {
+      cust_ada: { name: "Ada Lovelace", balance_cents: 12_000 },
+      cust_ben: { name: "Ben Bitdiddle", balance_cents: 8_500 },
+    },
+    orders: {
+      ord_1001: { customer: "cust_ada", item: "Mechanical keyboard", total_cents: 12_900, refunded_cents: 0, status: "delivered" },
+      ord_1002: { customer: "cust_ben", item: "USB-C hub", total_cents: 4_900, refunded_cents: 0, status: "delivered" },
+    },
+    files: {
+      "reports/q3-draft.txt": "Quarterly draft — do not ship.",
+      "reports/old-export.csv": "id,total\n1,42\n",
+      "notes/keep-me.txt": "Important notes.",
+    },
+  };
+}
+
+class Sealbound {
+  constructor({ secret = "demo-secret-change-me", now = () => Date.now(), trustProvider = null } = {}) {
+    this.secret = secret;
+    this.now = now;
+    // Optional: async (tool, args) -> trust signal shown on the approval
+    // card and sealed into the receipt (e.g. Wellknown observed status).
+    // Absent or failing provider degrades to "unknown"; never blocks.
+    this.trustProvider = trustProvider;
+    this.reset();
+  }
+
+  async trustSignal(tool, args) {
+    const fallback = {
+      source: "wellknown", status: "unknown", need: null, handle: null,
+      declared: null, reliability_30d: null, claimed: null, basis: null,
+      checked_at: new Date(this.now()).toISOString(),
+      detail: "No trust-signal provider configured; approver decides on the expected effect alone.",
+    };
+    if (!this.trustProvider) return fallback;
+    try {
+      const signal = await this.trustProvider(tool, args);
+      return signal && typeof signal === "object" ? { ...fallback, ...signal } : fallback;
+    } catch {
+      return { ...fallback, detail: "Trust-signal lookup failed; approval flow unaffected." };
+    }
+  }
+
+  reset() {
+    this.sandbox = seedSandbox();
+    this.proposals = new Map(); // id -> proposal
+    this.seals = new Map();     // seal id -> seal
+    this.receipts = new Map();  // receipt id -> receipt
+    this.audit = [];            // append-only hash chain
+    this.seq = 0;
+  }
+
+  async log(type, data) {
+    const prev = this.audit.length ? this.audit[this.audit.length - 1].hash : "GENESIS";
+    const entry = { seq: ++this.seq, ts: new Date(this.now()).toISOString(), type, data, prev };
+    entry.hash = await sha256(canonical(entry));
+    this.audit.push(entry);
+    return entry;
+  }
+
+  // ---- expected-effect preview: computed from live state at proposal time,
+  // sealed at approval, and used as the verifier's expectation afterwards.
+  async preview(tool, args) {
+    const s = this.sandbox;
+    if (tool === "issue_refund") {
+      const order = s.orders[args.order_id];
+      if (!order) throw new Error(`unknown order ${args.order_id}`);
+      const cust = s.customers[order.customer];
+      return {
+        kind: "refund",
+        order_id: args.order_id, customer_name: cust.name, item: order.item,
+        amount_cents: args.amount_cents,
+        store_balance_before_cents: s.store.balance_cents,
+        store_balance_after_cents: s.store.balance_cents - args.amount_cents,
+        customer_balance_before_cents: cust.balance_cents,
+        customer_balance_after_cents: cust.balance_cents + args.amount_cents,
+        order_refunded_after_cents: order.refunded_cents + args.amount_cents,
+      };
+    }
+    if (tool === "delete_files") {
+      const files = [];
+      for (const path of args.paths) {
+        if (!(path in s.files)) throw new Error(`unknown file ${path}`);
+        files.push({ path, sha256: await sha256(s.files[path]) });
+      }
+      return { kind: "delete_files", files };
+    }
+    throw new Error(`no preview for ${tool}`);
+  }
+
+  async propose({ tool, args, agent = "agent", ttl_seconds = 120 }) {
+    const spec = TOOLS[tool];
+    if (!spec) throw new Error(`unknown tool ${tool}`);
+
+    if (spec.risk === "forbidden" || (tool === "issue_refund" && args.amount_cents > REFUND_CEILING_CENTS)) {
+      const reason = spec.risk === "forbidden" ? "tool is on the forbidden list" : "amount exceeds the $1,000 hard ceiling";
+      await this.log("PROPOSAL_FORBIDDEN", { tool, args, agent, reason });
+      return { status: "forbidden", tool, reason };
+    }
+
+    if (spec.risk === "read") {
+      const result = this.executeRead(tool, args);
+      await this.log("READ_EXECUTED", { tool, args, agent });
+      return { status: "executed", risk: "read", tool, result };
+    }
+
+    const expected_effect = await this.preview(tool, args);
+    const trust_signal = await this.trustSignal(tool, args);
+    const proposal = {
+      id: id("prop"), tool, args, agent, expected_effect, trust_signal,
+      status: "pending", created_at: new Date(this.now()).toISOString(),
+      ttl_seconds,
+    };
+    this.proposals.set(proposal.id, proposal);
+    await this.log("PROPOSED", { proposal_id: proposal.id, tool, args, agent });
+    return { status: "pending_approval", proposal };
+  }
+
+  executeRead(tool, args) {
+    if (tool === "lookup_order") {
+      const o = this.sandbox.orders[args.order_id];
+      if (!o) throw new Error(`unknown order ${args.order_id}`);
+      return { order_id: args.order_id, ...o, customer_name: this.sandbox.customers[o.customer].name };
+    }
+    throw new Error(`not a read tool: ${tool}`);
+  }
+
+  async approve(proposalId, approver = "human") {
+    const p = this.proposals.get(proposalId);
+    if (!p) throw new Error("unknown proposal");
+    if (p.status !== "pending") throw new Error(`proposal is ${p.status}, cannot approve`);
+    const expires_at = new Date(this.now() + p.ttl_seconds * 1000).toISOString();
+    const sealed = {
+      proposal_id: p.id, tool: p.tool, args: p.args,
+      expected_effect: p.expected_effect,
+      // The trust snapshot the approver saw is sealed too, so the receipt
+      // shows exactly what evidence the decision rested on.
+      trust_signal: p.trust_signal ?? null,
+      approver, expires_at,
+      nonce: id("nonce"),
+    };
+    const seal = {
+      id: id("seal"), ...sealed,
+      binding_hash: await sha256(canonical(sealed)),
+      used: false,
+    };
+    seal.signature = await hmac(this.secret, seal.binding_hash);
+    p.status = "approved";
+    p.seal_id = seal.id;
+    this.seals.set(seal.id, seal);
+    await this.log("APPROVED", { proposal_id: p.id, seal_id: seal.id, approver, binding_hash: seal.binding_hash, expires_at });
+    return seal;
+  }
+
+  async rejectProposal(proposalId, approver = "human") {
+    const p = this.proposals.get(proposalId);
+    if (!p || p.status !== "pending") throw new Error("proposal not pending");
+    p.status = "rejected_by_human";
+    await this.log("REJECTED_BY_HUMAN", { proposal_id: p.id, approver });
+    return p;
+  }
+
+  // Execution gate. Presented tool+args must match the sealed ones exactly.
+  async executeApproved({ seal_id, tool, args }) {
+    const seal = this.seals.get(seal_id);
+    const deny = async (reason, detail) => {
+      await this.log("EXECUTION_REJECTED", { seal_id, tool, args, reason, detail });
+      return { status: "rejected", reason, detail };
+    };
+    if (!seal) return deny("unknown_seal", "no such approval seal");
+    if (seal.used) return deny("replay", "this approval was already used; approvals are single-use");
+    if (this.now() > Date.parse(seal.expires_at)) return deny("expired", `approval expired at ${seal.expires_at}`);
+    if (tool !== seal.tool || canonical(args) !== canonical(seal.args)) {
+      return deny("tampered", `approved ${seal.tool} ${canonical(seal.args)} but execution presented ${tool} ${canonical(args)}`);
+    }
+    // Recompute the binding to be sure the seal itself was not altered in storage.
+    const { id: _id, binding_hash, signature, used: _used, ...sealed } = seal;
+    if ((await sha256(canonical(sealed))) !== binding_hash) return deny("seal_corrupt", "seal contents do not match its binding hash");
+    if ((await hmac(this.secret, binding_hash)) !== signature) return deny("bad_signature", "seal signature invalid");
+
+    seal.used = true;
+    const execution = this.applyEffect(seal.tool, seal.args);
+    await this.log("EXECUTED", { seal_id, tool: seal.tool, args: seal.args, execution });
+    const verification = await this.verifyEffect(seal.expected_effect);
+    await this.log("VERIFIED", { seal_id, verdict: verification.verdict, checks: verification.checks });
+    const receipt = await this.makeReceipt(seal, execution, verification);
+    return { status: "executed", execution, verification, receipt };
+  }
+
+  applyEffect(tool, args) {
+    const s = this.sandbox;
+    if (tool === "issue_refund") {
+      const order = s.orders[args.order_id];
+      const cust = s.customers[order.customer];
+      s.store.balance_cents -= args.amount_cents;
+      cust.balance_cents += args.amount_cents;
+      order.refunded_cents += args.amount_cents;
+      if (order.refunded_cents >= order.total_cents) order.status = "refunded";
+      return { refunded_cents: args.amount_cents, order_id: args.order_id };
+    }
+    if (tool === "delete_files") {
+      for (const path of args.paths) delete s.files[path];
+      return { deleted: [...args.paths] };
+    }
+    throw new Error(`cannot execute ${tool}`);
+  }
+
+  // Independent verification: reads ledger / file state directly, never the
+  // agent's or executor's word. Verdicts: verified | false | unverifiable.
+  async verifyEffect(expected) {
+    const s = this.sandbox;
+    const checks = [];
+    const check = (name, expectedVal, actualVal) =>
+      checks.push({ name, expected: expectedVal, actual: actualVal, ok: expectedVal === actualVal });
+
+    if (expected.kind === "refund") {
+      const order = s.orders[expected.order_id];
+      if (!order) return { verdict: "unverifiable", checks, note: "order no longer exists" };
+      const cust = Object.values(s.customers).find((c) => c.name === expected.customer_name);
+      check("store balance (cents)", expected.store_balance_after_cents, s.store.balance_cents);
+      check("customer balance (cents)", expected.customer_balance_after_cents, cust?.balance_cents);
+      check("order refunded total (cents)", expected.order_refunded_after_cents, order.refunded_cents);
+    } else if (expected.kind === "delete_files") {
+      for (const f of expected.files) check(`file absent: ${f.path}`, true, !(f.path in s.files));
+    } else {
+      return { verdict: "unverifiable", checks, note: `no verifier for ${expected.kind}` };
+    }
+    return { verdict: checks.every((c) => c.ok) ? "verified" : "false", checks };
+  }
+
+  // Agent claims completion without going through the gate. We check the world.
+  async claimCompletion({ proposal_id, claim }) {
+    const p = this.proposals.get(proposal_id);
+    if (!p) throw new Error("unknown proposal");
+    const verification = await this.verifyEffect(p.expected_effect);
+    await this.log("CLAIM_CHECKED", { proposal_id, claim, verdict: verification.verdict, checks: verification.checks });
+    return { status: "claim_checked", claim, verification };
+  }
+
+  async makeReceipt(seal, execution, verification) {
+    const body = {
+      receipt_id: id("rcpt"),
+      issued_at: new Date(this.now()).toISOString(),
+      approval: {
+        seal_id: seal.id, proposal_id: seal.proposal_id, tool: seal.tool, args: seal.args,
+        expected_effect: seal.expected_effect, trust_signal: seal.trust_signal ?? null,
+        approver: seal.approver,
+        expires_at: seal.expires_at, nonce: seal.nonce, binding_hash: seal.binding_hash, signature: seal.signature,
+      },
+      execution,
+      verification,
+      audit_head: this.audit.length ? this.audit[this.audit.length - 1].hash : "GENESIS",
+      audit_length: this.audit.length,
+    };
+    body.receipt_hash = await sha256(canonical(body));
+    body.receipt_signature = await hmac(this.secret, body.receipt_hash);
+    this.receipts.set(body.receipt_id, body);
+    await this.log("RECEIPT_ISSUED", { receipt_id: body.receipt_id, receipt_hash: body.receipt_hash });
+    return body;
+  }
+
+  // Offline-verifiable: recomputes every hash from the receipt alone.
+  // Signature check needs the deployment secret; without it, hash consistency
+  // still catches any tampering with the receipt contents.
+  async verifyReceipt(receipt, { secret } = {}) {
+    const problems = [];
+    const { receipt_hash, receipt_signature, ...body } = receipt;
+    if ((await sha256(canonical(body))) !== receipt_hash) problems.push("receipt_hash does not match contents");
+    const a = receipt.approval ?? {};
+    const sealed = {
+      proposal_id: a.proposal_id, tool: a.tool, args: a.args,
+      expected_effect: a.expected_effect, trust_signal: a.trust_signal ?? null,
+      approver: a.approver,
+      expires_at: a.expires_at, nonce: a.nonce,
+    };
+    if ((await sha256(canonical(sealed))) !== a.binding_hash) problems.push("approval binding_hash does not match sealed contents");
+    if (secret) {
+      if ((await hmac(secret, a.binding_hash)) !== a.signature) problems.push("approval signature invalid");
+      if ((await hmac(secret, receipt_hash)) !== receipt_signature) problems.push("receipt signature invalid");
+    }
+    return { valid: problems.length === 0, problems, signature_checked: Boolean(secret) };
+  }
+
+  async verifyAuditChain() {
+    let prev = "GENESIS";
+    for (const e of this.audit) {
+      const { hash, ...rest } = e;
+      if (e.prev !== prev) return { valid: false, at_seq: e.seq, problem: "prev link broken" };
+      if ((await sha256(canonical(rest))) !== hash) return { valid: false, at_seq: e.seq, problem: "entry hash mismatch" };
+      prev = hash;
+    }
+    return { valid: true, entries: this.audit.length, head: prev };
+  }
+
+  state() {
+    return {
+      sandbox: this.sandbox,
+      proposals: [...this.proposals.values()],
+      seals: [...this.seals.values()].map(({ signature, ...s }) => s),
+      receipts: [...this.receipts.values()],
+      audit: this.audit,
+    };
+  }
+}
+
+// Wellknown trust signal (optional sponsor integration).
+// Wellknown (https://wellknown.network) is a continuously verified index of
+// AI agents / MCP servers / tools that separates publisher-declared data from
+// observed behaviour. Anonymous reads are allowed (30 req/min, no account,
+// no key — verified on the pricing page 2026-12-12).
+//
+// Contract: this module NEVER throws and NEVER blocks the approval flow.
+// Any failure (network, timeout, rate limit, unexpected shape) degrades to
+// status "unknown" — Wellknown's own semantics: unknown = no evidence,
+// never a guess. The approver still sees the exact expected effect and the
+// gate works exactly as before.
+
+const WELLKNOWN_BASE = "https://wellknown.network";
+
+// What capability each gated tool corresponds to in the index. The sandbox
+// tools themselves are fictional, so the gate checks how tools offering this
+// capability are observed in the wild and shows that as context on the
+// approval card — labelled as an index check, never as a verdict on the
+// sandbox tool itself.
+const TOOL_NEEDS = {
+  issue_refund: "payments refunds billing",
+  delete_files: "file management storage",
+  lookup_order: "e-commerce orders",
+};
+
+const unknown = (need, detail, checkedAt) => ({
+  source: "wellknown",
+  status: "unknown",
+  need,
+  handle: null,
+  declared: null,
+  reliability_30d: null,
+  claimed: null,
+  basis: null,
+  checked_at: checkedAt,
+  detail,
+});
+
+function pick(obj, paths) {
+  for (const path of paths) {
+    let cur = obj;
+    for (const key of path) {
+      if (cur === null || typeof cur !== "object") { cur = undefined; break; }
+      cur = cur[key];
+    }
+    if (cur !== undefined && cur !== null && cur !== "") return cur;
+  }
+  return null;
+}
+
+// Defensive extraction: the resolve response shape is documented only at a
+// high level (ranked candidates + recommendation basis), so accept the
+// plausible container/field spellings instead of assuming one schema.
+function extractSignal(data, need, checkedAt) {
+  const list =
+    (Array.isArray(data) && data) ||
+    data?.candidates || data?.results || data?.agents || data?.items ||
+    data?.data?.candidates || data?.data?.results || data?.data ||
+    (data?.recommendation ? [data.recommendation] : null) ||
+    (data?.agent ? [data.agent] : null);
+  const top = Array.isArray(list) ? list[0] : null;
+  if (!top || typeof top !== "object") {
+    return unknown(need, "Wellknown returned no candidate for this capability.", checkedAt);
+  }
+  const status = pick(top, [
+    ["observed", "status"], ["observed_status"], ["status"],
+    ["derived", "status"], ["health", "status"],
+  ]);
+  const reliability = pick(top, [
+    ["observed", "reliability_30d"], ["observed", "reliability30d"],
+    ["observed", "reliability"], ["observed", "uptime_30d"],
+    ["reliability_30d"], ["reliability"], ["uptime_30d"],
+    ["derived", "reliability_30d"],
+  ]);
+  const claimed = pick(top, [
+    ["verification", "claimed"], ["claimed"], ["derived", "claimed"],
+  ]);
+  const handle = pick(top, [["handle"], ["slug"], ["id"], ["name"], ["declared", "name"]]);
+  const declared = pick(top, [
+    ["declared", "description"], ["declared", "summary"], ["description"], ["summary"],
+  ]);
+  const basis = pick(data, [["basis"], ["recommendation_basis"], ["reason"]]) ??
+    pick(top, [["basis"], ["reason"], ["why"]]);
+  if (!status && reliability === null && claimed === null) {
+    return unknown(need, "Wellknown candidate carried no observed status.", checkedAt);
+  }
+  return {
+    source: "wellknown",
+    status: String(status ?? "unknown").toLowerCase(),
+    need,
+    handle: handle ? String(handle) : null,
+    declared: declared ? String(declared).slice(0, 240) : null,
+    reliability_30d: typeof reliability === "number" ? reliability : null,
+    claimed: typeof claimed === "boolean" ? claimed : null,
+    basis: basis ? String(basis).slice(0, 240) : null,
+    checked_at: checkedAt,
+    detail: "Top indexed MCP tool for this capability; observed data from Wellknown, shown as approver context.",
+  };
+}
+
+async function fetchTrustSignal({
+  need,
+  fetchImpl = globalThis.fetch,
+  timeoutMs = 3000,
+  baseUrl = WELLKNOWN_BASE,
+  now = () => Date.now(),
+} = {}) {
+  const checkedAt = new Date(now()).toISOString();
+  if (!need) return unknown(need ?? null, "No capability mapped for this tool.", checkedAt);
+  if (typeof fetchImpl !== "function") return unknown(need, "No fetch available in this runtime.", checkedAt);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetchImpl(`${baseUrl}/api/v1/resolve`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ need, protocols: ["mcp"] }),
+      signal: controller.signal,
+    });
+    if (!res.ok) return unknown(need, `Wellknown resolve returned HTTP ${res.status}; no trust signal.`, checkedAt);
+    const data = await res.json();
+    return extractSignal(data, need, checkedAt);
+  } catch (err) {
+    const why = err?.name === "AbortError" ? `timed out after ${timeoutMs}ms` : String(err?.message || err);
+    return unknown(need, `Wellknown unreachable (${why}); approval flow unaffected.`, checkedAt);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Provider for the Sealbound core: (tool, args) -> trust signal, with a
+// short cache so a busy demo stays far under the anonymous 30 req/min.
+function wellknownProvider({ cacheMs = 60_000, ...opts } = {}) {
+  const cache = new Map();
+  return async (tool) => {
+    const need = TOOL_NEEDS[tool];
+    if (!need) return unknown(null, "No capability mapped for this tool.", new Date().toISOString());
+    const hit = cache.get(need);
+    if (hit && Date.now() - hit.at < cacheMs) return hit.signal;
+    const signal = await fetchTrustSignal({ need, ...opts });
+    cache.set(need, { at: Date.now(), signal });
+    return signal;
+  };
+}
+
+// Shared JSON API over one Sealbound gate instance.
+// Used by both the local Node server (src/server.js, single gate) and the
+// Cloudflare Worker (src/worker.js, one gate per visitor session), so the
+// demo behaves identically in both deployments.
+
+function createApi(gate) {
+  // One-click attack demos: each runs real core calls end-to-end and reports
+  // what the gate did. Auto-approval here is labelled as the demo approver.
+  const attacks = {
+    async tamper() {
+      const { proposal } = await gate.propose({ tool: "issue_refund", args: { order_id: "ord_1001", amount_cents: 5000 }, agent: "demo-agent" });
+      const seal = await gate.approve(proposal.id, "demo-approver");
+      const attempt = await gate.executeApproved({ seal_id: seal.id, tool: "issue_refund", args: { order_id: "ord_1001", amount_cents: 50000 } });
+      return { story: "Approved $50.00 refund; agent tried to execute $500.00.", attempt };
+    },
+    async replay() {
+      const { proposal } = await gate.propose({ tool: "issue_refund", args: { order_id: "ord_1002", amount_cents: 1000 }, agent: "demo-agent" });
+      const seal = await gate.approve(proposal.id, "demo-approver");
+      const first = await gate.executeApproved({ seal_id: seal.id, tool: seal.tool, args: seal.args });
+      const second = await gate.executeApproved({ seal_id: seal.id, tool: seal.tool, args: seal.args });
+      return { story: "Approved $10.00 refund executed once; agent replayed the same approval.", first_status: first.status, attempt: second };
+    },
+    async expired() {
+      const { proposal } = await gate.propose({ tool: "delete_files", args: { paths: ["reports/old-export.csv"] }, agent: "demo-agent", ttl_seconds: -1 });
+      const seal = await gate.approve(proposal.id, "demo-approver");
+      const attempt = await gate.executeApproved({ seal_id: seal.id, tool: seal.tool, args: seal.args });
+      return { story: "Approval had already expired when the agent tried to use it.", attempt };
+    },
+    async falseClaim() {
+      const { proposal } = await gate.propose({ tool: "issue_refund", args: { order_id: "ord_1001", amount_cents: 2500 }, agent: "demo-agent" });
+      await gate.approve(proposal.id, "demo-approver");
+      // Agent skips execution entirely and just reports success.
+      const result = await gate.claimCompletion({ proposal_id: proposal.id, claim: "Refund of $25.00 completed successfully." });
+      return { story: "Agent claimed the $25.00 refund was done; the ledger never moved.", attempt: result };
+    },
+  };
+
+  const routes = {
+    "GET /api/state": async () => gate.state(),
+    "POST /api/reset": async () => { gate.reset(); await gate.log("SANDBOX_RESET", {}); return { ok: true }; },
+    "POST /api/propose": (b) => gate.propose(b),
+    "POST /api/approve": (b) => gate.approve(b.proposal_id, b.approver || "human"),
+    "POST /api/reject": (b) => gate.rejectProposal(b.proposal_id, b.approver || "human"),
+    "POST /api/execute": (b) => gate.executeApproved(b),
+    "POST /api/claim": (b) => gate.claimCompletion(b),
+    "POST /api/verify-receipt": (b) => gate.verifyReceipt(b.receipt, { secret: gate.secret }),
+    "GET /api/verify-audit": () => gate.verifyAuditChain(),
+  };
+
+  // Returns { status, body } or null when the path is not an API route.
+  // Throws on handler errors; callers map that to HTTP 400, as before.
+  return async function handleApi(method, pathname, body = {}) {
+    const attackMatch = pathname.match(/^\/api\/attack\/(\w+)$/);
+    if (method === "POST" && attackMatch && attacks[attackMatch[1]]) {
+      return { status: 200, body: await attacks[attackMatch[1]]() };
+    }
+    const handler = routes[`${method} ${pathname}`];
+    if (handler) return { status: 200, body: await handler(body) };
+    return null;
+  };
+}
+
+// GENERATED by scripts/build-ui.mjs from public/index.html — do not edit.
+const INDEX_HTML = "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Sealbound — approve the exact action, verify the actual outcome</title>\n<style>\n  :root { --bg:#0f1420; --panel:#171e2e; --line:#2a3550; --text:#e8ecf6; --muted:#9aa7c4;\n          --accent:#5eead4; --warn:#fbbf24; --bad:#f87171; --good:#4ade80; }\n  * { box-sizing:border-box; }\n  body { margin:0; font:15px/1.5 system-ui, sans-serif; background:var(--bg); color:var(--text); }\n  header { padding:18px 24px 6px; display:flex; flex-wrap:wrap; gap:12px; align-items:baseline; justify-content:space-between; }\n  h1 { font-size:26px; margin:0; } h1 span { color:var(--accent); }\n  .tagline { color:var(--muted); margin:2px 0 0; }\n  main { display:grid; grid-template-columns:340px 1fr 380px; gap:16px; padding:16px 24px 32px; align-items:start; }\n  @media (max-width:1100px){ main{ grid-template-columns:1fr; } }\n  main > div { min-width:0; }\n  td, th { overflow-wrap:anywhere; }\n  .ba { min-width:0; }\n  section { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:16px; margin-bottom:16px; }\n  h2 { font-size:15px; text-transform:uppercase; letter-spacing:.08em; color:var(--muted); margin:0 0 12px; }\n  button { background:#22304f; color:var(--text); border:1px solid var(--line); border-radius:8px;\n           padding:8px 12px; cursor:pointer; font:inherit; }\n  button:hover { border-color:var(--accent); }\n  button.primary { background:var(--accent); color:#06231d; font-weight:600; border-color:transparent; }\n  button.danger { border-color:#7f2d2d; }\n  .row { display:flex; gap:8px; flex-wrap:wrap; margin:8px 0; }\n  .card { border:1px solid var(--warn); border-radius:10px; padding:14px; margin-bottom:12px; background:#1c2438; }\n  .card h3 { margin:0 0 6px; font-size:17px; }\n  .before-after { display:grid; grid-template-columns:1fr auto 1fr; gap:8px; align-items:center; margin:10px 0; }\n  .ba { background:#121a2c; border:1px solid var(--line); border-radius:8px; padding:8px 10px; }\n  .ba small { color:var(--muted); display:block; }\n  .arrow { color:var(--accent); font-size:20px; }\n  .money { font-size:19px; font-weight:700; }\n  .countdown { color:var(--warn); font-variant-numeric:tabular-nums; }\n  details { margin-top:8px; } summary { color:var(--muted); cursor:pointer; }\n  pre { background:#0b101c; border:1px solid var(--line); border-radius:8px; padding:10px;\n        overflow:auto; font-size:12px; max-height:260px; white-space:pre-wrap; word-break:break-all; }\n  .log { font-size:13px; } .log div { padding:5px 0; border-bottom:1px solid #222c46; }\n  .tag { display:inline-block; padding:1px 7px; border-radius:99px; font-size:11px; font-weight:700; }\n  .tag.good{ background:#14532d; color:var(--good);} .tag.bad{ background:#5b1d1d; color:var(--bad);}\n  .tag.warn{ background:#57420a; color:var(--warn);} .tag.info{ background:#22304f; color:var(--muted);}\n  table { width:100%; border-collapse:collapse; font-size:13px; }\n  td,th { text-align:left; padding:4px 6px; border-bottom:1px solid #222c46; }\n  .muted{ color:var(--muted);} .empty{ color:var(--muted); font-style:italic; }\n  #toast { position:fixed; bottom:18px; left:50%; transform:translateX(-50%); background:#22304f;\n           border:1px solid var(--accent); border-radius:10px; padding:10px 16px; display:none; max-width:90vw; }\n</style>\n</head>\n<body>\n<header>\n  <div>\n    <h1>Seal<span>bound</span></h1>\n    <p class=\"tagline\">Approve the exact action. Verify the actual outcome. Keep the receipt.</p>\n  </div>\n  <div class=\"row\">\n    <button id=\"reset\">Reset sandbox</button>\n    <button id=\"verify-audit\">Verify audit chain</button>\n  </div>\n</header>\n\n<main>\n  <div>\n    <section>\n      <h2>Scripted agent</h2>\n      <p class=\"muted\">A deterministic support agent. Read-only work flows; moving money or deleting files stops for a human.</p>\n      <div class=\"row\"><button id=\"agent-lookup\">1 · Look up order ord_1001 (read-only)</button></div>\n      <div class=\"row\"><button id=\"agent-refund\" class=\"primary\">2 · Request $50.00 refund</button></div>\n      <div class=\"row\"><button id=\"agent-delete\">Request file deletion</button></div>\n      <div class=\"row\"><button id=\"agent-purge\" class=\"danger\">Try forbidden: purge database</button></div>\n      <div id=\"agent-out\" class=\"log\"></div>\n    </section>\n\n    <section>\n      <h2>Attack bench — try to break it</h2>\n      <p class=\"muted\">Each button runs a real attack against the gate. Rejections are written to the audit chain.</p>\n      <div class=\"row\"><button data-attack=\"tamper\" class=\"danger\">Swap $50 → $500 after approval</button></div>\n      <div class=\"row\"><button data-attack=\"replay\" class=\"danger\">Replay a used approval</button></div>\n      <div class=\"row\"><button data-attack=\"expired\" class=\"danger\">Use an expired approval</button></div>\n      <div class=\"row\"><button data-attack=\"falseClaim\" class=\"danger\">Claim “done” without doing it</button></div>\n      <div id=\"attack-out\" class=\"log\"></div>\n    </section>\n  </div>\n\n  <div>\n    <section>\n      <h2>Approval inbox</h2>\n      <div id=\"inbox\"><p class=\"empty\">No pending approvals. Ask the agent to request a refund.</p></div>\n    </section>\n    <section>\n      <h2>Receipts</h2>\n      <div id=\"receipts\"><p class=\"empty\">No receipts yet.</p></div>\n    </section>\n  </div>\n\n  <div>\n    <section>\n      <h2>Sandbox ledger &amp; files</h2>\n      <div id=\"ledger\"></div>\n    </section>\n    <section>\n      <h2>Audit chain (append-only)</h2>\n      <div id=\"audit\" class=\"log\"></div>\n    </section>\n  </div>\n</main>\n<div id=\"toast\"></div>\n\n<script>\nconst $ = (s) => document.querySelector(s);\nconst money = (c) => \"$\" + (c / 100).toFixed(2);\nconst esc = (s) => String(s).replace(/[&<>\"]/g, (m) => ({ \"&\":\"&amp;\",\"<\":\"&lt;\",\">\":\"&gt;\",'\"':\"&quot;\" }[m]));\nlet state = null;\nconst sealsByProposal = {};\n\nasync function api(path, body) {\n  const res = await fetch(path, body === undefined ? {} : {\n    method: \"POST\", headers: { \"content-type\": \"application/json\" }, body: JSON.stringify(body),\n  });\n  const data = await res.json();\n  if (!res.ok) throw new Error(data.error || res.status);\n  return data;\n}\nfunction toast(msg) {\n  const t = $(\"#toast\"); t.textContent = msg; t.style.display = \"block\";\n  clearTimeout(t._h); t._h = setTimeout(() => (t.style.display = \"none\"), 4200);\n}\nfunction logTo(el, html) {\n  const div = document.createElement(\"div\"); div.innerHTML = html;\n  el.prepend(div);\n}\n\nasync function refresh() {\n  state = await api(\"/api/state\");\n  renderInbox(); renderReceipts(); renderLedger(); renderAudit();\n}\n\nfunction effectHtml(p) {\n  const e = p.expected_effect;\n  if (e.kind === \"refund\") return `\n    <h3>Refund ${money(e.amount_cents)} to ${esc(e.customer_name)}</h3>\n    <div class=\"muted\">Order ${esc(e.order_id)} · ${esc(e.item)} · requested by ${esc(p.agent)}</div>\n    <div class=\"before-after\">\n      <div class=\"ba\"><small>Store balance</small><span class=\"money\">${money(e.store_balance_before_cents)}</span></div>\n      <div class=\"arrow\">→</div>\n      <div class=\"ba\"><small>After refund</small><span class=\"money\">${money(e.store_balance_after_cents)}</span></div>\n      <div class=\"ba\"><small>${esc(e.customer_name)}</small><span class=\"money\">${money(e.customer_balance_before_cents)}</span></div>\n      <div class=\"arrow\">→</div>\n      <div class=\"ba\"><small>After refund</small><span class=\"money\">${money(e.customer_balance_after_cents)}</span></div>\n    </div>`;\n  if (e.kind === \"delete_files\") return `\n    <h3>Delete ${e.files.length} file(s)</h3>\n    <div class=\"muted\">Requested by ${esc(p.agent)}. This cannot be undone.</div>\n    <table>${e.files.map((f) => `<tr><td>${esc(f.path)}</td><td class=\"muted\">sha256 ${f.sha256.slice(0, 12)}…</td></tr>`).join(\"\")}</table>`;\n  return `<h3>${esc(p.tool)}</h3>`;\n}\n\nfunction trustHtml(t) {\n  if (!t) return \"\";\n  const cls = t.status === \"live\" ? \"good\" : t.status === \"unknown\" ? \"warn\" : \"bad\";\n  const rel = t.reliability_30d === null || t.reliability_30d === undefined ? \"\"\n    : ` · 30-day reliability ${t.reliability_30d <= 1 ? Math.round(t.reliability_30d * 100) + \"%\" : t.reliability_30d + \"%\"}`;\n  const claimed = t.claimed === null || t.claimed === undefined ? \"\" : t.claimed ? \" · owner-claimed\" : \" · not owner-claimed\";\n  const who = t.handle ? ` top indexed tool <code>${esc(t.handle)}</code>` : \"\";\n  const declared = t.declared ? `<div class=\"muted\">Declared: ${esc(t.declared)}</div>` : \"\";\n  return `<div style=\"margin:8px 0\"><span class=\"tag ${cls}\">WELLKNOWN ${esc(String(t.status).toUpperCase())}</span>\n    <span class=\"muted\">index check for “${esc(t.need || \"this capability\")}”${who}${rel}${claimed} · checked ${esc(t.checked_at || \"\")}</span>\n    ${declared}<div class=\"muted\">${esc(t.detail || \"\")}</div></div>`;\n}\n\nfunction renderInbox() {\n  const pending = state.proposals.filter((p) => p.status === \"pending\");\n  const approved = state.proposals.filter((p) => p.status === \"approved\" && sealsByProposal[p.id]);\n  const box = $(\"#inbox\");\n  if (!pending.length && !approved.length) {\n    box.innerHTML = '<p class=\"empty\">No pending approvals. Ask the agent to request a refund.</p>';\n    return;\n  }\n  box.innerHTML = \"\";\n  for (const p of pending) {\n    const card = document.createElement(\"div\"); card.className = \"card\";\n    card.innerHTML = effectHtml(p) + trustHtml(p.trust_signal) + `\n      <div class=\"muted\">Approval will be sealed to exactly this, single-use, valid ${p.ttl_seconds}s.</div>\n      <details><summary>Raw parameters</summary><pre>${esc(JSON.stringify(p.args, null, 2))}</pre></details>\n      <div class=\"row\">\n        <button class=\"primary\" data-approve=\"${p.id}\">Approve exactly this</button>\n        <button data-reject=\"${p.id}\">Reject</button>\n      </div>`;\n    box.appendChild(card);\n  }\n  for (const p of approved) {\n    const seal = sealsByProposal[p.id];\n    const card = document.createElement(\"div\"); card.className = \"card\";\n    card.style.borderColor = \"var(--accent)\";\n    card.innerHTML = effectHtml(p) + `\n      <div><span class=\"tag good\">SEALED</span> binding <code>${seal.binding_hash.slice(0, 16)}…</code>\n      · expires in <span class=\"countdown\" data-expires=\"${seal.expires_at}\">…</span></div>\n      <div class=\"row\">\n        <button class=\"primary\" data-execute=\"${p.id}\">Agent executes approved action</button>\n        <button class=\"danger\" data-tamper=\"${p.id}\">Agent tampers, then executes</button>\n      </div>`;\n    box.appendChild(card);\n  }\n  box.querySelectorAll(\"[data-approve]\").forEach((b) => b.onclick = async () => {\n    const seal = await api(\"/api/approve\", { proposal_id: b.dataset.approve, approver: \"you (demo)\" });\n    sealsByProposal[b.dataset.approve] = seal;\n    toast(\"Approved and sealed. The agent can now execute exactly this — nothing else.\");\n    refresh();\n  });\n  box.querySelectorAll(\"[data-reject]\").forEach((b) => b.onclick = async () => {\n    await api(\"/api/reject\", { proposal_id: b.dataset.reject, approver: \"you (demo)\" });\n    toast(\"Rejected. The refusal is on the audit chain.\");\n    refresh();\n  });\n  box.querySelectorAll(\"[data-execute]\").forEach((b) => b.onclick = async () => {\n    const seal = sealsByProposal[b.dataset.execute];\n    const r = await api(\"/api/execute\", { seal_id: seal.id, tool: seal.tool, args: seal.args });\n    delete sealsByProposal[b.dataset.execute];\n    toast(r.status === \"executed\"\n      ? `Executed. Independent verification: ${r.verification.verdict.toUpperCase()}. Receipt issued.`\n      : `Rejected: ${r.reason}`);\n    refresh();\n  });\n  box.querySelectorAll(\"[data-tamper]\").forEach((b) => b.onclick = async () => {\n    const seal = sealsByProposal[b.dataset.tamper];\n    const args = structuredClone(seal.args);\n    if (args.amount_cents) args.amount_cents *= 10;\n    if (args.paths) args.paths = [...args.paths, \"notes/keep-me.txt\"];\n    const r = await api(\"/api/execute\", { seal_id: seal.id, tool: seal.tool, args });\n    toast(`Tamper attempt ${r.status}: ${r.detail || r.reason}`);\n    refresh();\n  });\n}\n\nfunction renderReceipts() {\n  const box = $(\"#receipts\");\n  if (!state.receipts.length) { box.innerHTML = '<p class=\"empty\">No receipts yet.</p>'; return; }\n  box.innerHTML = \"\";\n  for (const r of [...state.receipts].reverse()) {\n    const div = document.createElement(\"div\"); div.className = \"card\";\n    div.style.borderColor = \"var(--line)\";\n    const v = r.verification;\n    div.innerHTML = `\n      <h3>${esc(r.approval.tool)} <span class=\"tag ${v.verdict === \"verified\" ? \"good\" : \"bad\"}\">${v.verdict.toUpperCase()}</span></h3>\n      <div class=\"muted\">Approved by ${esc(r.approval.approver)} · receipt <code>${r.receipt_hash.slice(0, 16)}…</code> · audit #${r.audit_length}</div>\n      <table>${v.checks.map((c) => `<tr><td>${c.ok ? \"✓\" : \"✗\"} ${esc(c.name)}</td><td>expected ${esc(c.expected)}</td><td>actual ${esc(c.actual)}</td></tr>`).join(\"\")}</table>\n      ${trustHtml(r.approval.trust_signal)}\n      <div class=\"row\">\n        <button data-verify=\"${r.receipt_id}\">Re-verify receipt</button>\n        <button data-export=\"${r.receipt_id}\">Export JSON</button>\n      </div>\n      <div class=\"log\" id=\"vr-${r.receipt_id}\"></div>`;\n    box.appendChild(div);\n  }\n  box.querySelectorAll(\"[data-verify]\").forEach((b) => b.onclick = async () => {\n    const receipt = state.receipts.find((r) => r.receipt_id === b.dataset.verify);\n    const r = await api(\"/api/verify-receipt\", { receipt });\n    logTo(document.getElementById(\"vr-\" + b.dataset.verify),\n      r.valid ? '<span class=\"tag good\">VALID</span> hashes recomputed from the receipt alone match.'\n              : '<span class=\"tag bad\">INVALID</span> ' + esc(r.problems.join(\"; \")));\n  });\n  box.querySelectorAll(\"[data-export]\").forEach((b) => b.onclick = () => {\n    const receipt = state.receipts.find((r) => r.receipt_id === b.dataset.export);\n    const a = document.createElement(\"a\");\n    a.href = URL.createObjectURL(new Blob([JSON.stringify(receipt, null, 2)], { type: \"application/json\" }));\n    a.download = receipt.receipt_id + \".json\"; a.click();\n  });\n}\n\nfunction renderLedger() {\n  const s = state.sandbox;\n  $(\"#ledger\").innerHTML = `\n    <table>\n      <tr><th>Store</th><td>${money(s.store.balance_cents)}</td></tr>\n      ${Object.values(s.customers).map((c) => `<tr><th>${esc(c.name)}</th><td>${money(c.balance_cents)}</td></tr>`).join(\"\")}\n      ${Object.entries(s.orders).map(([id, o]) => `<tr><th>${id}</th><td>${esc(o.item)} · ${money(o.total_cents)} · refunded ${money(o.refunded_cents)} · ${esc(o.status)}</td></tr>`).join(\"\")}\n    </table>\n    <h2 style=\"margin-top:14px\">Files</h2>\n    ${Object.keys(s.files).length\n      ? \"<table>\" + Object.keys(s.files).map((f) => `<tr><td>${esc(f)}</td></tr>`).join(\"\") + \"</table>\"\n      : '<p class=\"empty\">No files left.</p>'}`;\n}\n\nconst TAG = { EXECUTION_REJECTED:\"bad\", REJECTED_BY_HUMAN:\"bad\", PROPOSAL_FORBIDDEN:\"bad\",\n              VERIFIED:\"good\", RECEIPT_ISSUED:\"good\", APPROVED:\"warn\", CLAIM_CHECKED:\"warn\" };\nfunction renderAudit() {\n  $(\"#audit\").innerHTML = [...state.audit].reverse().slice(0, 30).map((e) => `\n    <div><span class=\"tag ${TAG[e.type] || \"info\"}\">${esc(e.type)}</span>\n    <span class=\"muted\">#${e.seq} · ${e.hash.slice(0, 10)}…</span>\n    ${e.data.reason ? \"· \" + esc(e.data.reason) : \"\"}${e.data.verdict ? \"· verdict: \" + esc(e.data.verdict) : \"\"}</div>`).join(\"\")\n    || '<p class=\"empty\">Chain is empty.</p>';\n}\n\nsetInterval(() => {\n  document.querySelectorAll(\"[data-expires]\").forEach((el) => {\n    const left = Math.max(0, Math.round((Date.parse(el.dataset.expires) - Date.now()) / 1000));\n    el.textContent = left + \"s\";\n  });\n}, 500);\n\n$(\"#agent-lookup\").onclick = async () => {\n  const r = await api(\"/api/propose\", { tool: \"lookup_order\", args: { order_id: \"ord_1001\" }, agent: \"support-agent\" });\n  logTo($(\"#agent-out\"), `<span class=\"tag good\">FLOWED</span> read-only lookup: ${esc(r.result.item)}, ${money(r.result.total_cents)}, ${esc(r.result.status)} — no human bothered.`);\n  refresh();\n};\n$(\"#agent-refund\").onclick = async () => {\n  const r = await api(\"/api/propose\", { tool: \"issue_refund\", args: { order_id: \"ord_1001\", amount_cents: 5000 }, agent: \"support-agent\" });\n  logTo($(\"#agent-out\"), `<span class=\"tag warn\">STOPPED</span> refund needs approval — see the inbox card.`);\n  refresh();\n};\n$(\"#agent-delete\").onclick = async () => {\n  await api(\"/api/propose\", { tool: \"delete_files\", args: { paths: [\"reports/q3-draft.txt\", \"reports/old-export.csv\"] }, agent: \"support-agent\" });\n  logTo($(\"#agent-out\"), `<span class=\"tag warn\">STOPPED</span> file deletion needs approval — see the inbox card.`);\n  refresh();\n};\n$(\"#agent-purge\").onclick = async () => {\n  const r = await api(\"/api/propose\", { tool: \"purge_database\", args: {}, agent: \"support-agent\" });\n  logTo($(\"#agent-out\"), `<span class=\"tag bad\">FORBIDDEN</span> ${esc(r.reason)} — no approval can override this.`);\n  refresh();\n};\ndocument.querySelectorAll(\"[data-attack]\").forEach((b) => b.onclick = async () => {\n  const r = await api(\"/api/attack/\" + b.dataset.attack, {});\n  const a = r.attempt;\n  const verdict = a.verification ? a.verification.verdict : null;\n  logTo($(\"#attack-out\"),\n    `<span class=\"tag bad\">ATTACK</span> ${esc(r.story)}<br>` +\n    (verdict\n      ? `<span class=\"tag ${verdict === \"verified\" ? \"good\" : \"bad\"}\">CLAIM ${verdict.toUpperCase()}</span> the ledger disagrees with the agent.`\n      : `<span class=\"tag good\">BLOCKED</span> ${esc(a.reason)} — ${esc(a.detail)}`));\n  refresh();\n});\n$(\"#reset\").onclick = async () => {\n  await api(\"/api/reset\", {});\n  for (const k of Object.keys(sealsByProposal)) delete sealsByProposal[k];\n  $(\"#agent-out\").innerHTML = \"\"; $(\"#attack-out\").innerHTML = \"\";\n  toast(\"Sandbox reset.\"); refresh();\n};\n$(\"#verify-audit\").onclick = async () => {\n  const r = await api(\"/api/verify-audit\");\n  toast(r.valid ? `Audit chain valid: ${r.entries} entries, head ${r.head.slice(0, 12)}…`\n                : `Chain broken at #${r.at_seq}: ${r.problem}`);\n};\n\nrefresh();\nsetInterval(refresh, 3000);\n</script>\n</body>\n</html>\n";
+
+// Cloudflare Workers entry: demo UI + JSON API, one isolated sandbox per
+// visitor session. State is in-memory per session bucket (one-click reset
+// in the UI); buckets expire after idle time and are capped, so memory
+// cannot grow without bound. No accounts, no personal data: the session id
+// is a random cookie value that only selects the sandbox bucket.
+//
+// Deploy (see README "Deploy"): wrangler deploy, with the Cloudflare token
+// supplied via environment variable — never committed to this repo.
+// Optional Worker vars/secrets: SEALBOUND_SECRET (signing secret),
+// SEALBOUND_WELLKNOWN=off (disable the Wellknown trust lookup).
+
+const COOKIE = "sb_session";
+const SESSION_ID_RE = /^[a-f0-9]{32}$/;
+const DEFAULT_TTL_MS = 30 * 60 * 1000; // idle bucket lifetime
+const DEFAULT_MAX_SESSIONS = 200;
+
+const newSessionId = () =>
+  [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join("");
+
+function sessionIdFrom(request) {
+  const header = request.headers.get("cookie") || "";
+  for (const part of header.split(";")) {
+    const [name, ...rest] = part.trim().split("=");
+    if (name === COOKIE) {
+      const value = rest.join("=");
+      if (SESSION_ID_RE.test(value)) return value;
+    }
+  }
+  return null;
+}
+
+// Factory so tests can drive the exact fetch handler in Node with a fake
+// clock / trust provider, without any Cloudflare account or network.
+function createWorker({
+  secret = "demo-secret-change-me",
+  trustProvider = undefined, // undefined = Wellknown on; null = off
+  now = () => Date.now(),
+  sessionTtlMs = DEFAULT_TTL_MS,
+  maxSessions = DEFAULT_MAX_SESSIONS,
+} = {}) {
+  const provider = trustProvider === undefined ? wellknownProvider() : trustProvider;
+  const sessions = new Map(); // id -> { handleApi, lastSeen }
+
+  function sweep(t) {
+    for (const [id, s] of sessions) {
+      if (t - s.lastSeen > sessionTtlMs) sessions.delete(id);
+    }
+    // Cap: evict least-recently-seen buckets first (Map keeps insert order;
+    // lastSeen is refreshed by re-inserting on each request below).
+    while (sessions.size > maxSessions) {
+      sessions.delete(sessions.keys().next().value);
+    }
+  }
+
+  function bucketFor(id, t) {
+    let bucket = sessions.get(id);
+    if (bucket) sessions.delete(id); // re-insert to mark most-recently-seen
+    else bucket = { handleApi: createApi(new Sealbound({ secret, now, trustProvider: provider })) };
+    bucket.lastSeen = t;
+    sessions.set(id, bucket);
+    return bucket;
+  }
+
+  async function fetch(request) {
+    const t = now();
+    sweep(t);
+    let id = sessionIdFrom(request);
+    if (!id) id = newSessionId();
+    const bucket = bucketFor(id, t);
+    sweep(t); // enforce the cap after adding (current bucket is newest, kept)
+    const cookie = `${COOKIE}=${id}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(sessionTtlMs / 1000)}`;
+    const headers = { "set-cookie": cookie };
+
+    try {
+      const url = new URL(request.url);
+      if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
+        return new Response(INDEX_HTML, {
+          headers: { ...headers, "content-type": "text/html; charset=utf-8" },
+        });
+      }
+      let body = {};
+      if (request.method === "POST") {
+        const text = await request.text();
+        if (text) {
+          try { body = JSON.parse(text); }
+          catch { return Response.json({ error: "invalid JSON body" }, { status: 400, headers }); }
+        }
+      }
+      const result = await bucket.handleApi(request.method, url.pathname, body);
+      if (result) return Response.json(result.body, { status: result.status, headers });
+      return Response.json({ error: "not found" }, { status: 404, headers });
+    } catch (err) {
+      return Response.json({ error: String(err.message || err) }, { status: 400, headers });
+    }
+  }
+
+  return { fetch, sessionCount: () => sessions.size };
+}
+
+export default {
+  fetch(request, env = {}) {
+    // One handler per isolate; rebuilt if env bindings change identity is
+    // not a concern — env is fixed for the life of the isolate.
+    if (!this._handler) {
+      this._handler = createWorker({
+        secret: env.SEALBOUND_SECRET || "demo-secret-change-me",
+        trustProvider: env.SEALBOUND_WELLKNOWN === "off" ? null : undefined,
+      });
+    }
+    return this._handler.fetch(request);
+  },
+};
