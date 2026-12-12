@@ -140,7 +140,7 @@ test("path/order validation: prototype keys and junk are refused cleanly", async
   // Unknown / prototype order ids: clean Error, not TypeError.
   for (const order_id of ["__proto__", "toString", "ord_nope", 42, null]) {
     await assert.rejects(
-      () => gate.propose({ tool: "lookup_order", args: { order_id } }),
+      () => gate.propose({ tool: "lookup_order", args: { order_id }, agent: "a" }),
       (err) => err instanceof Error && !(err instanceof TypeError) && /unknown order/.test(err.message),
     );
     await assert.rejects(
@@ -148,7 +148,7 @@ test("path/order validation: prototype keys and junk are refused cleanly", async
       /unknown order/,
     );
   }
-  await assert.rejects(() => gate.propose({ tool: "toString", args: {} }), /unknown tool/);
+  await assert.rejects(() => gate.propose({ tool: "toString", args: {}, agent: "a" }), /unknown tool/);
 });
 
 test("TTL is clamped to 10..600 seconds", async () => {
@@ -375,4 +375,66 @@ test("stale precondition: two legitimate transfers, second refused then re-propo
   assert.equal(gate.sandbox.accounts.acct_ops.balance_cents, 80_000);
   const claim = await gate.claimCompletion({ proposal_id: a.proposal.id, claim: "First transfer done." });
   assert.equal(claim.verification.verdict, "verified");
+});
+
+test("identity normalization: homoglyph/zero-width/fullwidth/NUL cannot dodge separation of duties", async () => {
+  const gate = fresh();
+  const variants = [
+    "q\u0430-agent",        // Cyrillic а homoglyph
+    "qa\u200b-agent",       // zero-width space
+    "\uff51\uff41-agent",   // fullwidth qa
+    "qa-agent\u0000",       // trailing NUL
+    "qa-agent\u200d",       // zero-width joiner
+    "\u0391gent-x",         // Greek Alpha (different name, control below)
+  ];
+  for (const approver of variants.slice(0, 5)) {
+    const { proposal } = await gate.propose({
+      tool: "issue_refund", args: { order_id: "ord_1001", amount_cents: 1000 }, agent: "qa-agent",
+    });
+    await assert.rejects(() => gate.approve(proposal.id, approver), /separation of duties/);
+    assert.equal(proposal.status, "pending");
+  }
+  // Genuinely different approver still works.
+  const { proposal } = await gate.propose({
+    tool: "issue_refund", args: { order_id: "ord_1001", amount_cents: 1000 }, agent: "qa-agent",
+  });
+  const seal = await gate.approve(proposal.id, "store-owner");
+  assert.ok(seal.id);
+});
+
+test("empty/null/missing/non-string approver and agent are rejected, never defaulted", async () => {
+  const gate = fresh();
+  const { proposal } = await gate.propose({
+    tool: "issue_refund", args: { order_id: "ord_1001", amount_cents: 1000 }, agent: "qa-agent",
+  });
+  for (const bad of ["", null, undefined, 42, {}, "   ", "\u200b", "\u0000"]) {
+    await assert.rejects(() => gate.approve(proposal.id, bad), /approver must be a non-empty name/);
+    await assert.rejects(() => gate.rejectProposal(proposal.id, bad), /approver must be a non-empty name/);
+  }
+  assert.equal(proposal.status, "pending");
+  for (const bad of ["", null, undefined, 42, {}, "   ", "\u200b"]) {
+    await assert.rejects(
+      () => gate.propose({ tool: "issue_refund", args: { order_id: "ord_1001", amount_cents: 1000 }, agent: bad }),
+      /agent must be a non-empty name/,
+    );
+  }
+});
+
+test("send_email subject with CR/LF is rejected at propose time", async () => {
+  const gate = fresh();
+  for (const subject of ["Hi\r\nBcc: evil@example.com", "Hi\nthere", "Hi\rthere"]) {
+    const r = await gate.propose({
+      tool: "send_email",
+      args: { to: "customer@example.com", subject, body: "hello" },
+      agent: "support-agent",
+    });
+    assert.equal(r.status, "forbidden");
+    assert.match(r.reason, /CR\/LF/);
+  }
+  const ok = await gate.propose({
+    tool: "send_email",
+    args: { to: "customer@example.com", subject: "Your refund", body: "hello" },
+    agent: "support-agent",
+  });
+  assert.equal(ok.status, "pending_approval");
 });

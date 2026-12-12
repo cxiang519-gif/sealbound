@@ -24,6 +24,35 @@ async function hmac(secret, text) {
 
 const id = (prefix) => prefix + "_" + [...crypto.getRandomValues(new Uint8Array(8))].map((b) => b.toString(16).padStart(2, "0")).join("");
 
+// Identity normalization for separation-of-duties comparison: NFKC folds
+// fullwidth/compatibility variants, zero-width and control characters are
+// stripped, common Cyrillic/Greek homoglyphs fold to their Latin lookalikes,
+// then trim + case-fold. Display names are kept as given; only comparison
+// is normalized. This is a name check, not authentication — the approver
+// token (MCP / production HTTP) is the real gate.
+const CONFUSABLES = {
+  "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p", "\u0441": "c",
+  "\u0445": "x", "\u0443": "y", "\u0456": "i", "\u0458": "j", "\u0455": "s",
+  "\u04bb": "h", "\u043a": "k", "\u043c": "m", "\u0442": "t", "\u0432": "b",
+  "\u0410": "a", "\u0412": "b", "\u0415": "e", "\u041a": "k", "\u041c": "m",
+  "\u041d": "h", "\u041e": "o", "\u0420": "p", "\u0421": "c", "\u0422": "t",
+  "\u0425": "x", "\u0406": "i", "\u0408": "j", "\u0405": "s",
+  "\u03b1": "a", "\u03bf": "o", "\u03c1": "p", "\u03c4": "t", "\u03c7": "x",
+  "\u03bd": "v", "\u03b9": "i", "\u03ba": "k", "\u0391": "a", "\u0392": "b",
+  "\u0395": "e", "\u0397": "h", "\u0399": "i", "\u039a": "k", "\u039c": "m",
+  "\u039d": "n", "\u039f": "o", "\u03a1": "p", "\u03a4": "t", "\u03a7": "x",
+  "\u0396": "z",
+};
+export function normalizeIdentity(name) {
+  return String(name)
+    .normalize("NFKC")
+    .replace(/[\u200b-\u200d\ufeff\u0000-\u001f\u007f-\u009f]/g, "")
+    .replace(/[\u0370-\u04ff]/g, (ch) => CONFUSABLES[ch] ?? ch)
+    .trim()
+    .toLowerCase();
+}
+const validIdentity = (name) => typeof name === "string" && normalizeIdentity(name).length > 0;
+
 // Tool registry: risk tiers. read = flows, approval = sealed, forbidden = never.
 export const TOOLS = {
   lookup_order:    { risk: "read",      label: "Look up order" },
@@ -554,6 +583,7 @@ export class Sealbound {
       if (typeof args.subject !== "string" || !args.subject.trim() || args.subject.length > 200) {
         return "subject must be a non-empty string (max 200 chars)";
       }
+      if (/[\r\n]/.test(args.subject)) return "subject must not contain CR/LF";
       if (typeof args.body !== "string" || !args.body.trim() || args.body.length > 5000) {
         return "body must be a non-empty string (max 5000 chars)";
       }
@@ -591,10 +621,12 @@ export class Sealbound {
     return null;
   }
 
-  async propose({ tool, args = {}, agent = "agent", ttl_seconds = 120 }, { trustSignal = null } = {}) {
-    // Names are stored trimmed so whitespace variants cannot dodge the
-    // separation-of-duties comparison at approve time.
-    agent = typeof agent === "string" && agent.trim() ? agent.trim() : "agent";
+  async propose({ tool, args = {}, agent, ttl_seconds = 120 }, { trustSignal = null } = {}) {
+    // Proposer identity is required: missing/empty/non-string agent is
+    // rejected, never silently defaulted (a default would let an unnamed
+    // proposer be approved as if it were someone else).
+    if (!validIdentity(agent)) throw new Error("agent must be a non-empty name");
+    agent = agent.trim();
     const spec = this.toolSpec(tool);
     if (!spec) throw new Error(`unknown tool ${tool}`);
     // TTL is clamped: the proposing agent cannot mint a decade-long approval.
@@ -640,18 +672,19 @@ export class Sealbound {
     throw new Error(`not a read tool: ${tool}`);
   }
 
-  async approve(proposalId, approver = "human") {
+  async approve(proposalId, approver) {
     const p = this.proposals.get(proposalId);
     if (!p) throw new Error("unknown proposal");
-    if (typeof approver !== "string" || !approver.trim()) throw new Error("approver must be a non-empty name");
+    if (!validIdentity(approver)) throw new Error("approver must be a non-empty name");
     approver = approver.trim();
     // Separation of duties: the proposing agent cannot approve its own
-    // proposal under the same name. Comparison is normalized (trim +
-    // case-folding) so "QA-AGENT" cannot approve "qa-agent"'s proposal;
-    // display names are kept as given. This is a name check, not
-    // authentication — the approver token (MCP / production HTTP) is the
-    // real gate; the name check stops the honest-mistake and rename cases.
-    if (approver.trim().toLowerCase() === String(p.agent).trim().toLowerCase()) {
+    // proposal under the same name. Comparison is normalized (NFKC,
+    // zero-width/control stripping, homoglyph fold, trim, case-fold) so
+    // "QA-AGENT", fullwidth, zero-width-padded or homoglyph variants
+    // cannot approve "qa-agent"'s proposal; display names are kept as
+    // given. This is a name check, not authentication — the approver
+    // token (MCP / production HTTP) is the real gate.
+    if (normalizeIdentity(approver) === normalizeIdentity(p.agent)) {
       await this.log("APPROVAL_SELF_ATTEMPT", { proposal_id: p.id, agent: p.agent });
       throw new Error("separation of duties: the proposing agent cannot approve its own proposal");
     }
@@ -681,8 +714,8 @@ export class Sealbound {
     return seal;
   }
 
-  async rejectProposal(proposalId, approver = "human") {
-    if (typeof approver !== "string" || !approver.trim()) throw new Error("approver must be a non-empty name");
+  async rejectProposal(proposalId, approver) {
+    if (!validIdentity(approver)) throw new Error("approver must be a non-empty name");
     approver = approver.trim();
     const p = this.proposals.get(proposalId);
     if (!p || p.status !== "pending") throw new Error("proposal not pending");

@@ -77,7 +77,7 @@ export function createMcpTools(gate, { approverToken = null, demoMode = false } 
             await gate.log("APPROVAL_TOKEN_REFUSED", { proposal_id: args.proposal_id ?? null, approver: args.approver || null, via: "mcp" });
             throw new Error("approver token required: approval is human-only and the token is never given to the agent");
           }
-          const seal = await gate.approve(args.proposal_id, args.approver || "human");
+          const seal = await gate.approve(args.proposal_id, args.approver);
           const { executing, ...pub } = seal;
           return pub;
         }
@@ -85,7 +85,7 @@ export function createMcpTools(gate, { approverToken = null, demoMode = false } 
           await gate.log("APPROVAL_TOKEN_REFUSED", { proposal_id: args.proposal_id ?? null, approver: args.approver || null, via: "mcp" });
           throw new Error("approver token required: approval is human-only and the token is never given to the agent");
         }
-        const seal = await gate.approve(args.proposal_id, args.approver || "human");
+        const seal = await gate.approve(args.proposal_id, args.approver);
         const { executing, ...pub } = seal;
         return { ...pub, demo_mode: true, warning: MCP_DEMO_NOTE };
       }

@@ -5,7 +5,7 @@
 **Approve the exact action. Verify the actual outcome. Keep the receipt.**
 
 > **Evidence, up front**
-> - **77 automated tests** (`node --test`): closed loop across all built-in
+> - **80 automated tests** (`node --test`): closed loop across all built-in
 >   scenarios, tamper/replay/expiry, concurrent-replay in-process and
 >   across Worker isolates (D1 compare-and-swap), claim-hitchhiking
 >   rejection, aggregate over-refund/over-transfer guards, stale-precondition
@@ -32,7 +32,7 @@
 >   the same six tools over streamable HTTP, no clone needed; `GET /mcp`
 >   describes it.
 > - **Sandcovery run:** the full test suite ran in a Sandcovery EC2
->   sandbox — 75/75 pass at the time (suite has since grown to 77).
+>   sandbox — 75/75 pass at the time (suite has since grown to 80).
 > - **Wellknown listing:** https://wellknown.network/agents/sealbound —
 >   listed, live observed, owner verified.
 

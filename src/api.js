@@ -114,14 +114,14 @@ export function createApi(gate, { approverToken = null, seedDemoProposal = true 
     "POST /api/approve": async (b, headers) => {
       const refused = await checkApprover(b, headers);
       if (refused) return refused;
-      const seal = await gate.approve(b.proposal_id, b.approver || "human");
+      const seal = await gate.approve(b.proposal_id, b.approver);
       const { executing, ...pub } = seal;
       return demoMode ? { ...pub, demo_mode: true, warning: demoNote } : pub;
     },
     "POST /api/reject": async (b, headers) => {
       const refused = await checkApprover(b, headers);
       if (refused) return refused;
-      return gate.rejectProposal(b.proposal_id, b.approver || "human");
+      return gate.rejectProposal(b.proposal_id, b.approver);
     },
     "POST /api/execute": (b) => gate.executeApproved({ seal_id: b.seal_id, tool: b.tool, args: b.args }),
     "POST /api/claim": (b) => gate.claimCompletion({ proposal_id: b.proposal_id, claim: b.claim }),

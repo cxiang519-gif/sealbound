@@ -8,10 +8,10 @@ const refund = (gate, cents = 5000, extra = {}) =>
 
 test("read-only action flows without approval; forbidden is refused", async () => {
   const gate = fresh();
-  const read = await gate.propose({ tool: "lookup_order", args: { order_id: "ord_1001" } });
+  const read = await gate.propose({ tool: "lookup_order", args: { order_id: "ord_1001" }, agent: "test-agent" });
   assert.equal(read.status, "executed");
   assert.equal(read.result.item, "Mechanical keyboard");
-  const banned = await gate.propose({ tool: "purge_database", args: {} });
+  const banned = await gate.propose({ tool: "purge_database", args: {}, agent: "test-agent" });
   assert.equal(banned.status, "forbidden");
   const huge = await refund(gate, 200_000);
   assert.equal(huge.status, "forbidden");
@@ -78,7 +78,7 @@ test("false completion claim is judged false against the ledger", async () => {
 
 test("file deletion loop verifies absence; claim before deletion is false", async () => {
   const gate = fresh();
-  const { proposal } = await gate.propose({ tool: "delete_files", args: { paths: ["reports/old-export.csv"] } });
+  const { proposal } = await gate.propose({ tool: "delete_files", args: { paths: ["reports/old-export.csv"] }, agent: "test-agent" });
   const seal = await gate.approve(proposal.id, "owner");
   const early = await gate.claimCompletion({ proposal_id: proposal.id, claim: "Deleted." });
   assert.equal(early.verification.verdict, "false");
