@@ -1,0 +1,13 @@
+# Cloudflare Workers deployment for the Sealbound demo.
+# No account id, no token in this file — credentials come from the
+# environment at deploy time (see README "Deploy"):
+#   CLOUDFLARE_API_TOKEN=... CLOUDFLARE_ACCOUNT_ID=... npx wrangler deploy
+name = "sealbound"
+main = "src/worker.js"
+compatibility_date = "2024-11-01"
+workers_dev = true
+
+# Non-secret runtime vars. SEALBOUND_SECRET is set as a Worker secret
+# (wrangler secret put SEALBOUND_SECRET), never here.
+[vars]
+SEALBOUND_WELLKNOWN = "on"

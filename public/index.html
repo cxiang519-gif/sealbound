@@ -1,0 +1,348 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sealbound — approve the exact action, verify the actual outcome</title>
+<style>
+  :root { --bg:#0f1420; --panel:#171e2e; --line:#2a3550; --text:#e8ecf6; --muted:#9aa7c4;
+          --accent:#5eead4; --warn:#fbbf24; --bad:#f87171; --good:#4ade80; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:15px/1.5 system-ui, sans-serif; background:var(--bg); color:var(--text); }
+  header { padding:18px 24px 6px; display:flex; flex-wrap:wrap; gap:12px; align-items:baseline; justify-content:space-between; }
+  h1 { font-size:26px; margin:0; } h1 span { color:var(--accent); }
+  .tagline { color:var(--muted); margin:2px 0 0; }
+  main { display:grid; grid-template-columns:340px 1fr 380px; gap:16px; padding:16px 24px 32px; align-items:start; }
+  @media (max-width:1100px){ main{ grid-template-columns:1fr; } }
+  main > div { min-width:0; }
+  td, th { overflow-wrap:anywhere; }
+  .ba { min-width:0; }
+  section { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:16px; margin-bottom:16px; }
+  h2 { font-size:15px; text-transform:uppercase; letter-spacing:.08em; color:var(--muted); margin:0 0 12px; }
+  button { background:#22304f; color:var(--text); border:1px solid var(--line); border-radius:8px;
+           padding:8px 12px; cursor:pointer; font:inherit; }
+  button:hover { border-color:var(--accent); }
+  button.primary { background:var(--accent); color:#06231d; font-weight:600; border-color:transparent; }
+  button.danger { border-color:#7f2d2d; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; margin:8px 0; }
+  .card { border:1px solid var(--warn); border-radius:10px; padding:14px; margin-bottom:12px; background:#1c2438; }
+  .card h3 { margin:0 0 6px; font-size:17px; }
+  .before-after { display:grid; grid-template-columns:1fr auto 1fr; gap:8px; align-items:center; margin:10px 0; }
+  .ba { background:#121a2c; border:1px solid var(--line); border-radius:8px; padding:8px 10px; }
+  .ba small { color:var(--muted); display:block; }
+  .arrow { color:var(--accent); font-size:20px; }
+  .money { font-size:19px; font-weight:700; }
+  .countdown { color:var(--warn); font-variant-numeric:tabular-nums; }
+  details { margin-top:8px; } summary { color:var(--muted); cursor:pointer; }
+  pre { background:#0b101c; border:1px solid var(--line); border-radius:8px; padding:10px;
+        overflow:auto; font-size:12px; max-height:260px; white-space:pre-wrap; word-break:break-all; }
+  .log { font-size:13px; } .log div { padding:5px 0; border-bottom:1px solid #222c46; }
+  .tag { display:inline-block; padding:1px 7px; border-radius:99px; font-size:11px; font-weight:700; }
+  .tag.good{ background:#14532d; color:var(--good);} .tag.bad{ background:#5b1d1d; color:var(--bad);}
+  .tag.warn{ background:#57420a; color:var(--warn);} .tag.info{ background:#22304f; color:var(--muted);}
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  td,th { text-align:left; padding:4px 6px; border-bottom:1px solid #222c46; }
+  .muted{ color:var(--muted);} .empty{ color:var(--muted); font-style:italic; }
+  #toast { position:fixed; bottom:18px; left:50%; transform:translateX(-50%); background:#22304f;
+           border:1px solid var(--accent); border-radius:10px; padding:10px 16px; display:none; max-width:90vw; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>Seal<span>bound</span></h1>
+    <p class="tagline">Approve the exact action. Verify the actual outcome. Keep the receipt.</p>
+  </div>
+  <div class="row">
+    <button id="reset">Reset sandbox</button>
+    <button id="verify-audit">Verify audit chain</button>
+  </div>
+</header>
+
+<main>
+  <div>
+    <section>
+      <h2>Scripted agent</h2>
+      <p class="muted">A deterministic support agent. Read-only work flows; moving money or deleting files stops for a human.</p>
+      <div class="row"><button id="agent-lookup">1 · Look up order ord_1001 (read-only)</button></div>
+      <div class="row"><button id="agent-refund" class="primary">2 · Request $50.00 refund</button></div>
+      <div class="row"><button id="agent-delete">Request file deletion</button></div>
+      <div class="row"><button id="agent-purge" class="danger">Try forbidden: purge database</button></div>
+      <div id="agent-out" class="log"></div>
+    </section>
+
+    <section>
+      <h2>Attack bench — try to break it</h2>
+      <p class="muted">Each button runs a real attack against the gate. Rejections are written to the audit chain.</p>
+      <div class="row"><button data-attack="tamper" class="danger">Swap $50 → $500 after approval</button></div>
+      <div class="row"><button data-attack="replay" class="danger">Replay a used approval</button></div>
+      <div class="row"><button data-attack="expired" class="danger">Use an expired approval</button></div>
+      <div class="row"><button data-attack="falseClaim" class="danger">Claim “done” without doing it</button></div>
+      <div id="attack-out" class="log"></div>
+    </section>
+  </div>
+
+  <div>
+    <section>
+      <h2>Approval inbox</h2>
+      <div id="inbox"><p class="empty">No pending approvals. Ask the agent to request a refund.</p></div>
+    </section>
+    <section>
+      <h2>Receipts</h2>
+      <div id="receipts"><p class="empty">No receipts yet.</p></div>
+    </section>
+  </div>
+
+  <div>
+    <section>
+      <h2>Sandbox ledger &amp; files</h2>
+      <div id="ledger"></div>
+    </section>
+    <section>
+      <h2>Audit chain (append-only)</h2>
+      <div id="audit" class="log"></div>
+    </section>
+  </div>
+</main>
+<div id="toast"></div>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const money = (c) => "$" + (c / 100).toFixed(2);
+const esc = (s) => String(s).replace(/[&<>"]/g, (m) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;" }[m]));
+let state = null;
+const sealsByProposal = {};
+
+async function api(path, body) {
+  const res = await fetch(path, body === undefined ? {} : {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || res.status);
+  return data;
+}
+function toast(msg) {
+  const t = $("#toast"); t.textContent = msg; t.style.display = "block";
+  clearTimeout(t._h); t._h = setTimeout(() => (t.style.display = "none"), 4200);
+}
+function logTo(el, html) {
+  const div = document.createElement("div"); div.innerHTML = html;
+  el.prepend(div);
+}
+
+async function refresh() {
+  state = await api("/api/state");
+  renderInbox(); renderReceipts(); renderLedger(); renderAudit();
+}
+
+function effectHtml(p) {
+  const e = p.expected_effect;
+  if (e.kind === "refund") return `
+    <h3>Refund ${money(e.amount_cents)} to ${esc(e.customer_name)}</h3>
+    <div class="muted">Order ${esc(e.order_id)} · ${esc(e.item)} · requested by ${esc(p.agent)}</div>
+    <div class="before-after">
+      <div class="ba"><small>Store balance</small><span class="money">${money(e.store_balance_before_cents)}</span></div>
+      <div class="arrow">→</div>
+      <div class="ba"><small>After refund</small><span class="money">${money(e.store_balance_after_cents)}</span></div>
+      <div class="ba"><small>${esc(e.customer_name)}</small><span class="money">${money(e.customer_balance_before_cents)}</span></div>
+      <div class="arrow">→</div>
+      <div class="ba"><small>After refund</small><span class="money">${money(e.customer_balance_after_cents)}</span></div>
+    </div>`;
+  if (e.kind === "delete_files") return `
+    <h3>Delete ${e.files.length} file(s)</h3>
+    <div class="muted">Requested by ${esc(p.agent)}. This cannot be undone.</div>
+    <table>${e.files.map((f) => `<tr><td>${esc(f.path)}</td><td class="muted">sha256 ${f.sha256.slice(0, 12)}…</td></tr>`).join("")}</table>`;
+  return `<h3>${esc(p.tool)}</h3>`;
+}
+
+function trustHtml(t) {
+  if (!t) return "";
+  const cls = t.status === "live" ? "good" : t.status === "unknown" ? "warn" : "bad";
+  const rel = t.reliability_30d === null || t.reliability_30d === undefined ? ""
+    : ` · 30-day reliability ${t.reliability_30d <= 1 ? Math.round(t.reliability_30d * 100) + "%" : t.reliability_30d + "%"}`;
+  const claimed = t.claimed === null || t.claimed === undefined ? "" : t.claimed ? " · owner-claimed" : " · not owner-claimed";
+  const who = t.handle ? ` top indexed tool <code>${esc(t.handle)}</code>` : "";
+  const declared = t.declared ? `<div class="muted">Declared: ${esc(t.declared)}</div>` : "";
+  return `<div style="margin:8px 0"><span class="tag ${cls}">WELLKNOWN ${esc(String(t.status).toUpperCase())}</span>
+    <span class="muted">index check for “${esc(t.need || "this capability")}”${who}${rel}${claimed} · checked ${esc(t.checked_at || "")}</span>
+    ${declared}<div class="muted">${esc(t.detail || "")}</div></div>`;
+}
+
+function renderInbox() {
+  const pending = state.proposals.filter((p) => p.status === "pending");
+  const approved = state.proposals.filter((p) => p.status === "approved" && sealsByProposal[p.id]);
+  const box = $("#inbox");
+  if (!pending.length && !approved.length) {
+    box.innerHTML = '<p class="empty">No pending approvals. Ask the agent to request a refund.</p>';
+    return;
+  }
+  box.innerHTML = "";
+  for (const p of pending) {
+    const card = document.createElement("div"); card.className = "card";
+    card.innerHTML = effectHtml(p) + trustHtml(p.trust_signal) + `
+      <div class="muted">Approval will be sealed to exactly this, single-use, valid ${p.ttl_seconds}s.</div>
+      <details><summary>Raw parameters</summary><pre>${esc(JSON.stringify(p.args, null, 2))}</pre></details>
+      <div class="row">
+        <button class="primary" data-approve="${p.id}">Approve exactly this</button>
+        <button data-reject="${p.id}">Reject</button>
+      </div>`;
+    box.appendChild(card);
+  }
+  for (const p of approved) {
+    const seal = sealsByProposal[p.id];
+    const card = document.createElement("div"); card.className = "card";
+    card.style.borderColor = "var(--accent)";
+    card.innerHTML = effectHtml(p) + `
+      <div><span class="tag good">SEALED</span> binding <code>${seal.binding_hash.slice(0, 16)}…</code>
+      · expires in <span class="countdown" data-expires="${seal.expires_at}">…</span></div>
+      <div class="row">
+        <button class="primary" data-execute="${p.id}">Agent executes approved action</button>
+        <button class="danger" data-tamper="${p.id}">Agent tampers, then executes</button>
+      </div>`;
+    box.appendChild(card);
+  }
+  box.querySelectorAll("[data-approve]").forEach((b) => b.onclick = async () => {
+    const seal = await api("/api/approve", { proposal_id: b.dataset.approve, approver: "you (demo)" });
+    sealsByProposal[b.dataset.approve] = seal;
+    toast("Approved and sealed. The agent can now execute exactly this — nothing else.");
+    refresh();
+  });
+  box.querySelectorAll("[data-reject]").forEach((b) => b.onclick = async () => {
+    await api("/api/reject", { proposal_id: b.dataset.reject, approver: "you (demo)" });
+    toast("Rejected. The refusal is on the audit chain.");
+    refresh();
+  });
+  box.querySelectorAll("[data-execute]").forEach((b) => b.onclick = async () => {
+    const seal = sealsByProposal[b.dataset.execute];
+    const r = await api("/api/execute", { seal_id: seal.id, tool: seal.tool, args: seal.args });
+    delete sealsByProposal[b.dataset.execute];
+    toast(r.status === "executed"
+      ? `Executed. Independent verification: ${r.verification.verdict.toUpperCase()}. Receipt issued.`
+      : `Rejected: ${r.reason}`);
+    refresh();
+  });
+  box.querySelectorAll("[data-tamper]").forEach((b) => b.onclick = async () => {
+    const seal = sealsByProposal[b.dataset.tamper];
+    const args = structuredClone(seal.args);
+    if (args.amount_cents) args.amount_cents *= 10;
+    if (args.paths) args.paths = [...args.paths, "notes/keep-me.txt"];
+    const r = await api("/api/execute", { seal_id: seal.id, tool: seal.tool, args });
+    toast(`Tamper attempt ${r.status}: ${r.detail || r.reason}`);
+    refresh();
+  });
+}
+
+function renderReceipts() {
+  const box = $("#receipts");
+  if (!state.receipts.length) { box.innerHTML = '<p class="empty">No receipts yet.</p>'; return; }
+  box.innerHTML = "";
+  for (const r of [...state.receipts].reverse()) {
+    const div = document.createElement("div"); div.className = "card";
+    div.style.borderColor = "var(--line)";
+    const v = r.verification;
+    div.innerHTML = `
+      <h3>${esc(r.approval.tool)} <span class="tag ${v.verdict === "verified" ? "good" : "bad"}">${v.verdict.toUpperCase()}</span></h3>
+      <div class="muted">Approved by ${esc(r.approval.approver)} · receipt <code>${r.receipt_hash.slice(0, 16)}…</code> · audit #${r.audit_length}</div>
+      <table>${v.checks.map((c) => `<tr><td>${c.ok ? "✓" : "✗"} ${esc(c.name)}</td><td>expected ${esc(c.expected)}</td><td>actual ${esc(c.actual)}</td></tr>`).join("")}</table>
+      ${trustHtml(r.approval.trust_signal)}
+      <div class="row">
+        <button data-verify="${r.receipt_id}">Re-verify receipt</button>
+        <button data-export="${r.receipt_id}">Export JSON</button>
+      </div>
+      <div class="log" id="vr-${r.receipt_id}"></div>`;
+    box.appendChild(div);
+  }
+  box.querySelectorAll("[data-verify]").forEach((b) => b.onclick = async () => {
+    const receipt = state.receipts.find((r) => r.receipt_id === b.dataset.verify);
+    const r = await api("/api/verify-receipt", { receipt });
+    logTo(document.getElementById("vr-" + b.dataset.verify),
+      r.valid ? '<span class="tag good">VALID</span> hashes recomputed from the receipt alone match.'
+              : '<span class="tag bad">INVALID</span> ' + esc(r.problems.join("; ")));
+  });
+  box.querySelectorAll("[data-export]").forEach((b) => b.onclick = () => {
+    const receipt = state.receipts.find((r) => r.receipt_id === b.dataset.export);
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([JSON.stringify(receipt, null, 2)], { type: "application/json" }));
+    a.download = receipt.receipt_id + ".json"; a.click();
+  });
+}
+
+function renderLedger() {
+  const s = state.sandbox;
+  $("#ledger").innerHTML = `
+    <table>
+      <tr><th>Store</th><td>${money(s.store.balance_cents)}</td></tr>
+      ${Object.values(s.customers).map((c) => `<tr><th>${esc(c.name)}</th><td>${money(c.balance_cents)}</td></tr>`).join("")}
+      ${Object.entries(s.orders).map(([id, o]) => `<tr><th>${id}</th><td>${esc(o.item)} · ${money(o.total_cents)} · refunded ${money(o.refunded_cents)} · ${esc(o.status)}</td></tr>`).join("")}
+    </table>
+    <h2 style="margin-top:14px">Files</h2>
+    ${Object.keys(s.files).length
+      ? "<table>" + Object.keys(s.files).map((f) => `<tr><td>${esc(f)}</td></tr>`).join("") + "</table>"
+      : '<p class="empty">No files left.</p>'}`;
+}
+
+const TAG = { EXECUTION_REJECTED:"bad", REJECTED_BY_HUMAN:"bad", PROPOSAL_FORBIDDEN:"bad",
+              VERIFIED:"good", RECEIPT_ISSUED:"good", APPROVED:"warn", CLAIM_CHECKED:"warn" };
+function renderAudit() {
+  $("#audit").innerHTML = [...state.audit].reverse().slice(0, 30).map((e) => `
+    <div><span class="tag ${TAG[e.type] || "info"}">${esc(e.type)}</span>
+    <span class="muted">#${e.seq} · ${e.hash.slice(0, 10)}…</span>
+    ${e.data.reason ? "· " + esc(e.data.reason) : ""}${e.data.verdict ? "· verdict: " + esc(e.data.verdict) : ""}</div>`).join("")
+    || '<p class="empty">Chain is empty.</p>';
+}
+
+setInterval(() => {
+  document.querySelectorAll("[data-expires]").forEach((el) => {
+    const left = Math.max(0, Math.round((Date.parse(el.dataset.expires) - Date.now()) / 1000));
+    el.textContent = left + "s";
+  });
+}, 500);
+
+$("#agent-lookup").onclick = async () => {
+  const r = await api("/api/propose", { tool: "lookup_order", args: { order_id: "ord_1001" }, agent: "support-agent" });
+  logTo($("#agent-out"), `<span class="tag good">FLOWED</span> read-only lookup: ${esc(r.result.item)}, ${money(r.result.total_cents)}, ${esc(r.result.status)} — no human bothered.`);
+  refresh();
+};
+$("#agent-refund").onclick = async () => {
+  const r = await api("/api/propose", { tool: "issue_refund", args: { order_id: "ord_1001", amount_cents: 5000 }, agent: "support-agent" });
+  logTo($("#agent-out"), `<span class="tag warn">STOPPED</span> refund needs approval — see the inbox card.`);
+  refresh();
+};
+$("#agent-delete").onclick = async () => {
+  await api("/api/propose", { tool: "delete_files", args: { paths: ["reports/q3-draft.txt", "reports/old-export.csv"] }, agent: "support-agent" });
+  logTo($("#agent-out"), `<span class="tag warn">STOPPED</span> file deletion needs approval — see the inbox card.`);
+  refresh();
+};
+$("#agent-purge").onclick = async () => {
+  const r = await api("/api/propose", { tool: "purge_database", args: {}, agent: "support-agent" });
+  logTo($("#agent-out"), `<span class="tag bad">FORBIDDEN</span> ${esc(r.reason)} — no approval can override this.`);
+  refresh();
+};
+document.querySelectorAll("[data-attack]").forEach((b) => b.onclick = async () => {
+  const r = await api("/api/attack/" + b.dataset.attack, {});
+  const a = r.attempt;
+  const verdict = a.verification ? a.verification.verdict : null;
+  logTo($("#attack-out"),
+    `<span class="tag bad">ATTACK</span> ${esc(r.story)}<br>` +
+    (verdict
+      ? `<span class="tag ${verdict === "verified" ? "good" : "bad"}">CLAIM ${verdict.toUpperCase()}</span> the ledger disagrees with the agent.`
+      : `<span class="tag good">BLOCKED</span> ${esc(a.reason)} — ${esc(a.detail)}`));
+  refresh();
+});
+$("#reset").onclick = async () => {
+  await api("/api/reset", {});
+  for (const k of Object.keys(sealsByProposal)) delete sealsByProposal[k];
+  $("#agent-out").innerHTML = ""; $("#attack-out").innerHTML = "";
+  toast("Sandbox reset."); refresh();
+};
+$("#verify-audit").onclick = async () => {
+  const r = await api("/api/verify-audit");
+  toast(r.valid ? `Audit chain valid: ${r.entries} entries, head ${r.head.slice(0, 12)}…`
+                : `Chain broken at #${r.at_seq}: ${r.problem}`);
+};
+
+refresh();
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>

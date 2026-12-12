@@ -1,0 +1,116 @@
+// Cloudflare Workers entry: demo UI + JSON API, one isolated sandbox per
+// visitor session. State is in-memory per session bucket (one-click reset
+// in the UI); buckets expire after idle time and are capped, so memory
+// cannot grow without bound. No accounts, no personal data: the session id
+// is a random cookie value that only selects the sandbox bucket.
+//
+// Deploy (see README "Deploy"): wrangler deploy, with the Cloudflare token
+// supplied via environment variable — never committed to this repo.
+// Optional Worker vars/secrets: SEALBOUND_SECRET (signing secret),
+// SEALBOUND_WELLKNOWN=off (disable the Wellknown trust lookup).
+import { Sealbound } from "./core.js";
+import { createApi } from "./api.js";
+import { wellknownProvider } from "./wellknown.js";
+import { INDEX_HTML } from "./ui.js";
+
+const COOKIE = "sb_session";
+const SESSION_ID_RE = /^[a-f0-9]{32}$/;
+const DEFAULT_TTL_MS = 30 * 60 * 1000; // idle bucket lifetime
+const DEFAULT_MAX_SESSIONS = 200;
+
+const newSessionId = () =>
+  [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join("");
+
+function sessionIdFrom(request) {
+  const header = request.headers.get("cookie") || "";
+  for (const part of header.split(";")) {
+    const [name, ...rest] = part.trim().split("=");
+    if (name === COOKIE) {
+      const value = rest.join("=");
+      if (SESSION_ID_RE.test(value)) return value;
+    }
+  }
+  return null;
+}
+
+// Factory so tests can drive the exact fetch handler in Node with a fake
+// clock / trust provider, without any Cloudflare account or network.
+export function createWorker({
+  secret = "demo-secret-change-me",
+  trustProvider = undefined, // undefined = Wellknown on; null = off
+  now = () => Date.now(),
+  sessionTtlMs = DEFAULT_TTL_MS,
+  maxSessions = DEFAULT_MAX_SESSIONS,
+} = {}) {
+  const provider = trustProvider === undefined ? wellknownProvider() : trustProvider;
+  const sessions = new Map(); // id -> { handleApi, lastSeen }
+
+  function sweep(t) {
+    for (const [id, s] of sessions) {
+      if (t - s.lastSeen > sessionTtlMs) sessions.delete(id);
+    }
+    // Cap: evict least-recently-seen buckets first (Map keeps insert order;
+    // lastSeen is refreshed by re-inserting on each request below).
+    while (sessions.size > maxSessions) {
+      sessions.delete(sessions.keys().next().value);
+    }
+  }
+
+  function bucketFor(id, t) {
+    let bucket = sessions.get(id);
+    if (bucket) sessions.delete(id); // re-insert to mark most-recently-seen
+    else bucket = { handleApi: createApi(new Sealbound({ secret, now, trustProvider: provider })) };
+    bucket.lastSeen = t;
+    sessions.set(id, bucket);
+    return bucket;
+  }
+
+  async function fetch(request) {
+    const t = now();
+    sweep(t);
+    let id = sessionIdFrom(request);
+    if (!id) id = newSessionId();
+    const bucket = bucketFor(id, t);
+    sweep(t); // enforce the cap after adding (current bucket is newest, kept)
+    const cookie = `${COOKIE}=${id}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(sessionTtlMs / 1000)}`;
+    const headers = { "set-cookie": cookie };
+
+    try {
+      const url = new URL(request.url);
+      if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
+        return new Response(INDEX_HTML, {
+          headers: { ...headers, "content-type": "text/html; charset=utf-8" },
+        });
+      }
+      let body = {};
+      if (request.method === "POST") {
+        const text = await request.text();
+        if (text) {
+          try { body = JSON.parse(text); }
+          catch { return Response.json({ error: "invalid JSON body" }, { status: 400, headers }); }
+        }
+      }
+      const result = await bucket.handleApi(request.method, url.pathname, body);
+      if (result) return Response.json(result.body, { status: result.status, headers });
+      return Response.json({ error: "not found" }, { status: 404, headers });
+    } catch (err) {
+      return Response.json({ error: String(err.message || err) }, { status: 400, headers });
+    }
+  }
+
+  return { fetch, sessionCount: () => sessions.size };
+}
+
+export default {
+  fetch(request, env = {}) {
+    // One handler per isolate; rebuilt if env bindings change identity is
+    // not a concern — env is fixed for the life of the isolate.
+    if (!this._handler) {
+      this._handler = createWorker({
+        secret: env.SEALBOUND_SECRET || "demo-secret-change-me",
+        trustProvider: env.SEALBOUND_WELLKNOWN === "off" ? null : undefined,
+      });
+    }
+    return this._handler.fetch(request);
+  },
+};
