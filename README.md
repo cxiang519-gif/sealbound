@@ -18,6 +18,10 @@
 >   rejected, false "done" caught, honest execution verified —
 >   [report](examples/redteam-report.md) ·
 >   [full transcript](examples/redteam-transcript.jsonl).
+> - **Remote MCP host-verified**: an independent LLM agent drove the public
+>   endpoint end to end (self-approval refused, tamper rejected, honest
+>   execution verified, receipt valid) —
+>   [transcript](examples/remote-mcp-transcript.md).
 > - **Bring your own API**: register any external API as a gated tool —
 >   hand-written functions (`registerTool`) or pure-JSON declarative HTTP
 >   config (`registerHttpTool`, see below); the verifier re-reads the
