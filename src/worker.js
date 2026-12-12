@@ -41,6 +41,8 @@ export function createWorker({
   now = () => Date.now(),
   sessionTtlMs = DEFAULT_TTL_MS,
   maxSessions = DEFAULT_MAX_SESSIONS,
+  db = null, // optional D1 binding: persist each session's sandbox in a row,
+  // so requests landing on different Worker isolates see the same state.
 } = {}) {
   const provider = trustProvider === undefined ? wellknownProvider() : trustProvider;
   const sessions = new Map(); // id -> { handleApi, lastSeen }
@@ -59,7 +61,10 @@ export function createWorker({
   function bucketFor(id, t) {
     let bucket = sessions.get(id);
     if (bucket) sessions.delete(id); // re-insert to mark most-recently-seen
-    else bucket = { handleApi: createApi(new Sealbound({ secret, now, trustProvider: provider })) };
+    else {
+      const gate = new Sealbound({ secret, now, trustProvider: provider });
+      bucket = { gate, handleApi: createApi(gate) };
+    }
     bucket.lastSeen = t;
     sessions.set(id, bucket);
     return bucket;
@@ -90,7 +95,18 @@ export function createWorker({
           catch { return Response.json({ error: "invalid JSON body" }, { status: 400, headers }); }
         }
       }
+      if (db && url.pathname.startsWith("/api/")) {
+        const row = await db.prepare("SELECT state FROM sessions WHERE id = ?").bind(id).first();
+        if (row) bucket.gate.restore(row.state);
+        else bucket.gate.reset();
+      }
       const result = await bucket.handleApi(request.method, url.pathname, body);
+      if (db && request.method === "POST" && result) {
+        await db.prepare(
+          "INSERT INTO sessions (id, state, updated_at) VALUES (?, ?, ?) " +
+          "ON CONFLICT(id) DO UPDATE SET state = excluded.state, updated_at = excluded.updated_at"
+        ).bind(id, bucket.gate.serialize(), t).run();
+      }
       if (result) return Response.json(result.body, { status: result.status, headers });
       return Response.json({ error: "not found" }, { status: 404, headers });
     } catch (err) {
@@ -109,6 +125,7 @@ export default {
       this._handler = createWorker({
         secret: env.SEALBOUND_SECRET || "demo-secret-change-me",
         trustProvider: env.SEALBOUND_WELLKNOWN === "off" ? null : undefined,
+        db: env.DB || null,
       });
     }
     return this._handler.fetch(request);

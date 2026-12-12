@@ -162,3 +162,35 @@ test("wellknown smoke: lit / unknown / unreachable verdicts, never throws", asyn
   assert.equal(http.verdict, "unreachable");
   assert.equal(http.http_status, 429);
 });
+
+test("d1-backed sessions survive across worker instances (isolates)", async () => {
+  const rows = new Map();
+  const db = {
+    prepare(sql) {
+      return {
+        bind(...args) {
+          return {
+            async first() { return rows.has(args[0]) ? { state: rows.get(args[0]) } : null; },
+            async run() { rows.set(args[0], args[1]); },
+          };
+        },
+      };
+    },
+  };
+  const mk = () => createWorker({ trustProvider: null, db });
+  const post = (w, path, body, cookie) => w.fetch(new Request("https://demo.example" + path, {
+    method: "POST", headers: { "content-type": "application/json", ...(cookie ? { cookie } : {}) },
+    body: JSON.stringify(body),
+  }));
+  const r1 = await post(mk(), "/api/propose", { tool: "issue_refund", args: { order_id: "ord_1001", amount_cents: 5000 }, agent: "a" });
+  const cookie = r1.headers.get("set-cookie").split(";")[0];
+  const { proposal } = await r1.json();
+  // A different instance (fresh isolate, empty memory) must see the proposal.
+  const r2 = await post(mk(), "/api/approve", { proposal_id: proposal.id, approver: "human" }, cookie);
+  const seal = await r2.json();
+  assert.ok(seal.id, JSON.stringify(seal));
+  const r3 = await post(mk(), "/api/execute", { seal_id: seal.id, tool: "issue_refund", args: { order_id: "ord_1001", amount_cents: 5000 } }, cookie);
+  const done = await r3.json();
+  assert.equal(done.status, "executed");
+  assert.equal(done.verification.verdict, "verified");
+});

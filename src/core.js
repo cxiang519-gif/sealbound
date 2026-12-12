@@ -88,6 +88,29 @@ export class Sealbound {
     this.seq = 0;
   }
 
+  // JSON snapshot of all mutable state, so a stateless host (Cloudflare
+  // Worker + D1) can persist one visitor's sandbox between requests.
+  serialize() {
+    return JSON.stringify({
+      sandbox: this.sandbox,
+      proposals: [...this.proposals.values()],
+      seals: [...this.seals.values()],
+      receipts: [...this.receipts.values()],
+      audit: this.audit,
+      seq: this.seq,
+    });
+  }
+
+  restore(json) {
+    const s = JSON.parse(json);
+    this.sandbox = s.sandbox;
+    this.proposals = new Map(s.proposals.map((p) => [p.id, p]));
+    this.seals = new Map(s.seals.map((x) => [x.id, x]));
+    this.receipts = new Map(s.receipts.map((r) => [r.receipt_id, r]));
+    this.audit = s.audit;
+    this.seq = s.seq;
+  }
+
   async log(type, data) {
     const prev = this.audit.length ? this.audit[this.audit.length - 1].hash : "GENESIS";
     const entry = { seq: ++this.seq, ts: new Date(this.now()).toISOString(), type, data, prev };

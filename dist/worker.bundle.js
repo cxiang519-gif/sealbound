@@ -88,6 +88,29 @@ class Sealbound {
     this.seq = 0;
   }
 
+  // JSON snapshot of all mutable state, so a stateless host (Cloudflare
+  // Worker + D1) can persist one visitor's sandbox between requests.
+  serialize() {
+    return JSON.stringify({
+      sandbox: this.sandbox,
+      proposals: [...this.proposals.values()],
+      seals: [...this.seals.values()],
+      receipts: [...this.receipts.values()],
+      audit: this.audit,
+      seq: this.seq,
+    });
+  }
+
+  restore(json) {
+    const s = JSON.parse(json);
+    this.sandbox = s.sandbox;
+    this.proposals = new Map(s.proposals.map((p) => [p.id, p]));
+    this.seals = new Map(s.seals.map((x) => [x.id, x]));
+    this.receipts = new Map(s.receipts.map((r) => [r.receipt_id, r]));
+    this.audit = s.audit;
+    this.seq = s.seq;
+  }
+
   async log(type, data) {
     const prev = this.audit.length ? this.audit[this.audit.length - 1].hash : "GENESIS";
     const entry = { seq: ++this.seq, ts: new Date(this.now()).toISOString(), type, data, prev };
@@ -590,6 +613,8 @@ function createWorker({
   now = () => Date.now(),
   sessionTtlMs = DEFAULT_TTL_MS,
   maxSessions = DEFAULT_MAX_SESSIONS,
+  db = null, // optional D1 binding: persist each session's sandbox in a row,
+  // so requests landing on different Worker isolates see the same state.
 } = {}) {
   const provider = trustProvider === undefined ? wellknownProvider() : trustProvider;
   const sessions = new Map(); // id -> { handleApi, lastSeen }
@@ -608,7 +633,10 @@ function createWorker({
   function bucketFor(id, t) {
     let bucket = sessions.get(id);
     if (bucket) sessions.delete(id); // re-insert to mark most-recently-seen
-    else bucket = { handleApi: createApi(new Sealbound({ secret, now, trustProvider: provider })) };
+    else {
+      const gate = new Sealbound({ secret, now, trustProvider: provider });
+      bucket = { gate, handleApi: createApi(gate) };
+    }
     bucket.lastSeen = t;
     sessions.set(id, bucket);
     return bucket;
@@ -639,7 +667,18 @@ function createWorker({
           catch { return Response.json({ error: "invalid JSON body" }, { status: 400, headers }); }
         }
       }
+      if (db && url.pathname.startsWith("/api/")) {
+        const row = await db.prepare("SELECT state FROM sessions WHERE id = ?").bind(id).first();
+        if (row) bucket.gate.restore(row.state);
+        else bucket.gate.reset();
+      }
       const result = await bucket.handleApi(request.method, url.pathname, body);
+      if (db && request.method === "POST" && result) {
+        await db.prepare(
+          "INSERT INTO sessions (id, state, updated_at) VALUES (?, ?, ?) " +
+          "ON CONFLICT(id) DO UPDATE SET state = excluded.state, updated_at = excluded.updated_at"
+        ).bind(id, bucket.gate.serialize(), t).run();
+      }
       if (result) return Response.json(result.body, { status: result.status, headers });
       return Response.json({ error: "not found" }, { status: 404, headers });
     } catch (err) {
@@ -658,6 +697,7 @@ export default {
       this._handler = createWorker({
         secret: env.SEALBOUND_SECRET || "demo-secret-change-me",
         trustProvider: env.SEALBOUND_WELLKNOWN === "off" ? null : undefined,
+        db: env.DB || null,
       });
     }
     return this._handler.fetch(request);
