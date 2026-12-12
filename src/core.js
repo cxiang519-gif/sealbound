@@ -45,14 +45,19 @@ function seedSandbox() {
   return {
     store: { name: "Demo Store", balance_cents: 500_000 },
     customers: {
-      cust_ada: { name: "Ada Lovelace", email: "ada@example.com", tier: "standard", address: "12 Analytical Way", balance_cents: 12_000 },
-      cust_ben: { name: "Ben Bitdiddle", email: "ben@example.com", tier: "standard", address: "9 Lambda Lane", balance_cents: 8_500 },
+      cust_ada: { name: "Ada Lovelace", email: "ada@example.com", tier: "standard", address: "12 Analytical Way", balance_cents: 12_000, record_version: 1 },
+      cust_ben: { name: "Ben Bitdiddle", email: "ben@example.com", tier: "standard", address: "9 Lambda Lane", balance_cents: 8_500, record_version: 1 },
     },
     accounts: {
       acct_ops: { name: "Operations", balance_cents: 100_000 },
       acct_vendor: { name: "Vendor payable", balance_cents: 5_000 },
     },
     outbox: [],
+    // Execution ledger: one entry per action actually executed through
+    // the gate, bound to the sealed intent id. claimCompletion requires
+    // an entry for *this* proposal, so another action that happens to
+    // push the world to the expected state cannot verify a false claim.
+    executions: [],
     orders: {
       ord_1001: { customer: "cust_ada", item: "Mechanical keyboard", total_cents: 12_900, refunded_cents: 0, status: "delivered" },
       ord_1002: { customer: "cust_ben", item: "USB-C hub", total_cents: 4_900, refunded_cents: 0, status: "delivered" },
@@ -386,6 +391,7 @@ export class Sealbound {
         [id, { ...(seed.customers[id] || {}), ...c }])),
       accounts: s.sandbox.accounts || seed.accounts,
       outbox: s.sandbox.outbox || [],
+      executions: s.sandbox.executions || [],
     };
     this.proposals = new Map(s.proposals.map((p) => [p.id, p]));
     this.seals = new Map(s.seals.map((x) => [x.id, { ...x, executing: false }]));
@@ -423,6 +429,7 @@ export class Sealbound {
       const cust = s.customers[order.customer];
       return {
         kind: "refund",
+        intent_id: id("refund"),
         order_id: args.order_id, customer_name: cust.name, item: order.item,
         amount_cents: args.amount_cents,
         store_balance_before_cents: s.store.balance_cents,
@@ -438,7 +445,7 @@ export class Sealbound {
         if (!has(s.files, path)) throw new Error(`unknown file ${path}`);
         files.push({ path, sha256: await sha256(s.files[path]) });
       }
-      return { kind: "delete_files", files };
+      return { kind: "delete_files", intent_id: id("delete"), files };
     }
     if (tool === "send_email") {
       return {
@@ -457,8 +464,11 @@ export class Sealbound {
       const cust = s.customers[args.customer_id];
       return {
         kind: "update_record",
+        intent_id: id("update"),
         customer_id: args.customer_id, customer_name: cust.name,
         field: args.field, before: cust[args.field], after: args.value,
+        record_version_before: cust.record_version ?? 1,
+        record_version_after: (cust.record_version ?? 1) + 1,
       };
     }
     if (tool === "transfer_funds") {
@@ -468,6 +478,9 @@ export class Sealbound {
       const to = s.accounts[args.to_account];
       return {
         kind: "transfer_funds",
+        // Sealed transfer serial: execution writes a ledger entry with
+        // exactly this id; a claim without it cannot verify.
+        intent_id: id("transfer"),
         from_account: args.from_account, from_name: from.name,
         to_account: args.to_account, to_name: to.name,
         amount_cents: args.amount_cents,
@@ -707,6 +720,19 @@ export class Sealbound {
         const receipt = await this.makeReceipt(seal, execution, verification);
         return { status: "execution_failed", execution, verification, receipt };
       }
+      // Bind the execution-ledger entry to this proposal/seal. Built-ins
+      // already recorded one under the sealed intent id; custom tools get
+      // their entry here. claimCompletion requires this entry.
+      {
+        const entries = Array.isArray(this.sandbox.executions) ? this.sandbox.executions : [];
+        const mine = entries.find((e) => e.execution_id && e.execution_id === execution?.execution_id)
+          || entries.find((e) => seal.expected_effect?.intent_id && e.intent_id === seal.expected_effect.intent_id && !e.proposal_id);
+        if (mine) { mine.proposal_id = seal.proposal_id; mine.seal_id = seal.id; }
+        else this.recordExecution({
+          intent_id: seal.expected_effect?.intent_id ?? null,
+          proposal_id: seal.proposal_id, seal_id: seal.id, tool: seal.tool,
+        });
+      }
       await this.log("EXECUTED", { seal_id, tool: seal.tool, args: seal.args, execution });
       const verification = await this.verifyEffect(seal.expected_effect, { tool: seal.tool, args: seal.args, result: execution });
       await this.log("VERIFIED", { seal_id, verdict: verification.verdict, checks: verification.checks });
@@ -715,6 +741,16 @@ export class Sealbound {
     } finally {
       seal.executing = false;
     }
+  }
+
+  // Append to the execution ledger. Built-in applyEffect calls this with
+  // the sealed intent id; executeApproved stamps proposal/seal ids on the
+  // entry (and creates the entry for custom tools).
+  recordExecution(entry) {
+    if (!Array.isArray(this.sandbox.executions)) this.sandbox.executions = [];
+    const full = { execution_id: id("exec"), ts: new Date(this.now()).toISOString(), ...entry };
+    this.sandbox.executions.push(full);
+    return full;
   }
 
   applyEffect(tool, args, expected = null) {
@@ -735,7 +771,10 @@ export class Sealbound {
       cust.balance_cents += args.amount_cents;
       order.refunded_cents += args.amount_cents;
       if (order.refunded_cents >= order.total_cents) order.status = "refunded";
-      return { refunded_cents: args.amount_cents, order_id: args.order_id };
+      const entry = this.recordExecution({
+        intent_id: expected?.intent_id ?? null, tool, order_id: args.order_id, amount_cents: args.amount_cents,
+      });
+      return { refunded_cents: args.amount_cents, order_id: args.order_id, intent_id: entry.intent_id, execution_id: entry.execution_id };
     }
     if (tool === "delete_files") {
       // Re-check existence at execution: a file deleted by an earlier
@@ -744,7 +783,10 @@ export class Sealbound {
       const missing = args.paths.find((path) => !has(s.files, path));
       if (missing) throw new Error(`file no longer exists: ${missing}`);
       for (const path of args.paths) delete s.files[path];
-      return { deleted: [...args.paths] };
+      const entry = this.recordExecution({
+        intent_id: expected?.intent_id ?? null, tool, paths: [...args.paths],
+      });
+      return { deleted: [...args.paths], intent_id: entry.intent_id, execution_id: entry.execution_id };
     }
     if (tool === "send_email") {
       const entry = {
@@ -753,12 +795,22 @@ export class Sealbound {
         sent_at: new Date(this.now()).toISOString(),
       };
       s.outbox.push(entry);
-      return { sent_to: args.to, subject: args.subject, outbox_size: s.outbox.length };
+      const exec = this.recordExecution({
+        intent_id: expected?.intent_id ?? null, tool, to: args.to, subject: args.subject,
+      });
+      return { sent_to: args.to, subject: args.subject, outbox_size: s.outbox.length, intent_id: exec.intent_id, execution_id: exec.execution_id };
     }
     if (tool === "update_record") {
       if (!has(s.customers, args.customer_id)) throw new Error(`unknown customer ${args.customer_id}`);
-      s.customers[args.customer_id][args.field] = args.value;
-      return { customer_id: args.customer_id, field: args.field, value: args.value };
+      const cust = s.customers[args.customer_id];
+      cust[args.field] = args.value;
+      cust.record_version = (cust.record_version ?? 1) + 1;
+      const entry = this.recordExecution({
+        intent_id: expected?.intent_id ?? null, tool,
+        customer_id: args.customer_id, field: args.field, value: args.value,
+        record_version: cust.record_version,
+      });
+      return { customer_id: args.customer_id, field: args.field, value: args.value, record_version: cust.record_version, intent_id: entry.intent_id, execution_id: entry.execution_id };
     }
     if (tool === "transfer_funds") {
       if (!has(s.accounts, args.from_account)) throw new Error(`unknown account ${args.from_account}`);
@@ -774,7 +826,11 @@ export class Sealbound {
       }
       from.balance_cents -= args.amount_cents;
       to.balance_cents += args.amount_cents;
-      return { transferred_cents: args.amount_cents, from_account: args.from_account, to_account: args.to_account };
+      const entry = this.recordExecution({
+        intent_id: expected?.intent_id ?? null, transfer_id: expected?.intent_id ?? null, tool,
+        from_account: args.from_account, to_account: args.to_account, amount_cents: args.amount_cents,
+      });
+      return { transferred_cents: args.amount_cents, from_account: args.from_account, to_account: args.to_account, transfer_id: entry.transfer_id, execution_id: entry.execution_id };
     }
     throw new Error(`cannot execute ${tool}`);
   }
@@ -813,8 +869,16 @@ export class Sealbound {
       check("store balance (cents)", expected.store_balance_after_cents, s.store.balance_cents);
       check("customer balance (cents)", expected.customer_balance_after_cents, cust?.balance_cents);
       check("order refunded total (cents)", expected.order_refunded_after_cents, order.refunded_cents);
+      if (expected.intent_id) {
+        const entry = (s.executions || []).find((e) => e.intent_id === expected.intent_id);
+        check("refund execution record", true, Boolean(entry && entry.order_id === expected.order_id && entry.amount_cents === expected.amount_cents));
+      }
     } else if (expected.kind === "delete_files") {
       for (const f of expected.files) check(`file absent: ${f.path}`, true, !has(s.files, f.path));
+      if (expected.intent_id) {
+        const entry = (s.executions || []).find((e) => e.intent_id === expected.intent_id);
+        check("deletion execution record", true, Boolean(entry));
+      }
     } else if (expected.kind === "send_email") {
       const entry = s.outbox.find((e) => e.intent_id === expected.intent_id);
       check("email in outbox", true, Boolean(entry));
@@ -826,23 +890,56 @@ export class Sealbound {
     } else if (expected.kind === "update_record") {
       if (!has(s.customers, expected.customer_id)) return { verdict: "unverifiable", checks, note: "customer no longer exists" };
       check(`${expected.field} value`, expected.after, s.customers[expected.customer_id][expected.field]);
+      if (expected.record_version_after !== undefined) {
+        check("record version", expected.record_version_after, s.customers[expected.customer_id].record_version ?? 1);
+      }
+      if (expected.intent_id) {
+        const entry = (s.executions || []).find((e) => e.intent_id === expected.intent_id);
+        check("record-update execution record", true,
+          Boolean(entry && entry.customer_id === expected.customer_id && entry.field === expected.field
+            && entry.value === expected.after && entry.record_version === expected.record_version_after));
+      }
     } else if (expected.kind === "transfer_funds") {
       if (!has(s.accounts, expected.from_account) || !has(s.accounts, expected.to_account)) {
         return { verdict: "unverifiable", checks, note: "account no longer exists" };
       }
       check("source balance (cents)", expected.from_balance_after_cents, s.accounts[expected.from_account].balance_cents);
       check("destination balance (cents)", expected.to_balance_after_cents, s.accounts[expected.to_account].balance_cents);
+      if (expected.intent_id) {
+        const entry = (s.executions || []).find((e) => e.transfer_id === expected.intent_id || e.intent_id === expected.intent_id);
+        check("transfer ledger entry (sealed serial)", true,
+          Boolean(entry && entry.from_account === expected.from_account && entry.to_account === expected.to_account
+            && entry.amount_cents === expected.amount_cents));
+      }
     } else {
       return { verdict: "unverifiable", checks, note: `no verifier for ${expected.kind}` };
     }
     return { verdict: checks.every((c) => c.ok) ? "verified" : "false", checks };
   }
 
-  // Agent claims completion without going through the gate. We check the world.
+  // Agent claims completion. Two things must hold: (1) an execution-ledger
+  // entry bound to *this* proposal / sealed intent exists — world state
+  // alone is not evidence, because another approved action can push the
+  // world to exactly the expected state (claim hitchhiking); (2) the
+  // world still matches the sealed expected effect. No entry -> false,
+  // even if every balance/field happens to match.
   async claimCompletion({ proposal_id, claim }) {
     const p = this.proposals.get(proposal_id);
     if (!p) throw new Error("unknown proposal");
-    const verification = await this.verifyEffect(p.expected_effect, { tool: p.tool, args: p.args, result: null });
+    const intentId = p.expected_effect?.intent_id ?? null;
+    const entry = (this.sandbox.executions || []).find((e) =>
+      e.proposal_id === proposal_id || (intentId && e.intent_id === intentId && e.proposal_id === proposal_id));
+    const world = await this.verifyEffect(p.expected_effect, { tool: p.tool, args: p.args, result: null });
+    const checks = [
+      { name: "execution record bound to this proposal", expected: true, actual: Boolean(entry), ok: Boolean(entry) },
+      ...world.checks,
+    ];
+    const verification = entry
+      ? { ...world, checks, verdict: world.verdict === "verified" && checks.every((c) => c.ok) ? "verified" : world.verdict === "unverifiable" ? "unverifiable" : "false" }
+      : {
+          verdict: "false", checks,
+          note: "no execution record bound to this proposal/intent; matching world state alone cannot verify a claim (another action may have produced it)",
+        };
     await this.log("CLAIM_CHECKED", { proposal_id, claim, verdict: verification.verdict, checks: verification.checks });
     return { status: "claim_checked", claim, verification };
   }

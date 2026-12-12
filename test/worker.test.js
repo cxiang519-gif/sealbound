@@ -169,20 +169,60 @@ test("wellknown smoke: lit / unknown / unreachable verdicts, never throws", asyn
   assert.equal(http.http_status, 429);
 });
 
-test("d1-backed sessions survive across worker instances (isolates)", async () => {
-  const rows = new Map();
-  const db = {
+// Fake D1 with real CAS semantics: rows carry a version, conditional
+// UPDATE ... WHERE version = ? only lands when the version still matches,
+// and meta.changes reports whether it did. Reads/writes yield to the
+// event loop so concurrent requests genuinely interleave like isolates.
+function makeFakeD1() {
+  const rows = new Map(); // id -> { state, version, updated_at }
+  let hasVersion = false;
+  const tick = () => new Promise((r) => setTimeout(r, 0));
+  return {
+    rows,
     prepare(sql) {
       return {
         bind(...args) {
           return {
-            async first() { return rows.has(args[0]) ? { state: rows.get(args[0]) } : null; },
-            async run() { rows.set(args[0], args[1]); },
+            async first() {
+              const row = rows.get(args[0]);
+              const snapshot = row ? { state: row.state, version: row.version } : null;
+              await tick();
+              return snapshot;
+            },
+            async run() {
+              await tick();
+              if (/^ALTER TABLE/.test(sql)) {
+                if (hasVersion) throw new Error("duplicate column name: version");
+                hasVersion = true;
+                return { meta: { changes: 0 } };
+              }
+              if (/^INSERT OR IGNORE/.test(sql)) {
+                const [id, state, updated_at] = args;
+                if (rows.has(id)) return { meta: { changes: 0 } };
+                const version = Number(sql.match(/VALUES \(\?, \?, \?, (\d+)\)/)[1]);
+                rows.set(id, { state, version, updated_at });
+                return { meta: { changes: 1 } };
+              }
+              if (/^UPDATE sessions SET state/.test(sql)) {
+                const [state, updated_at, id, version] = args;
+                const row = rows.get(id);
+                if (!row || row.version !== version) return { meta: { changes: 0 } };
+                rows.set(id, { state, version: version + 1, updated_at });
+                return { meta: { changes: 1 } };
+              }
+              throw new Error(`fake D1: unhandled SQL: ${sql}`);
+            },
           };
         },
+        // Unbound statements (ALTER TABLE ... ADD COLUMN version).
+        async run() { return this.bind().run(); },
       };
     },
   };
+}
+
+test("d1-backed sessions survive across worker instances (isolates)", async () => {
+  const db = makeFakeD1();
   const mk = () => createWorker({ trustProvider: null, db });
   const post = (w, path, body, cookie) => w.fetch(new Request("https://demo.example" + path, {
     method: "POST", headers: { "content-type": "application/json", ...(cookie ? { cookie } : {}) },
@@ -199,4 +239,46 @@ test("d1-backed sessions survive across worker instances (isolates)", async () =
   const done = await r3.json();
   assert.equal(done.status, "executed");
   assert.equal(done.verification.verdict, "verified");
+});
+
+test("d1 CAS: concurrent execution of one seal across isolates executes exactly once", async () => {
+  const db = makeFakeD1();
+  const mk = () => createWorker({ secret: "test-secret", trustProvider: null, db });
+  const post = (w, path, body, cookie) => w.fetch(new Request("https://demo.example" + path, {
+    method: "POST", headers: { "content-type": "application/json", ...(cookie ? { cookie } : {}) },
+    body: JSON.stringify(body),
+  }));
+  const r1 = await post(mk(), "/api/propose", { tool: "issue_refund", args: { order_id: "ord_1001", amount_cents: 5000 }, agent: "a" });
+  const cookie = r1.headers.get("set-cookie").split(";")[0];
+  const { proposal } = await r1.json();
+  const seal = await (await post(mk(), "/api/approve", { proposal_id: proposal.id, approver: "human" }, cookie)).json();
+  assert.ok(seal.id, JSON.stringify(seal));
+
+  // Four isolates race the same seal. Exactly one may execute; the CAS
+  // losers re-read the winner's snapshot and must come back replay.
+  const results = await Promise.all([0, 1, 2, 3].map(async () => {
+    const res = await post(mk(), "/api/execute",
+      { seal_id: seal.id, tool: "issue_refund", args: { order_id: "ord_1001", amount_cents: 5000 } }, cookie);
+    return res.json();
+  }));
+  assert.equal(results.filter((r) => r.status === "executed").length, 1, JSON.stringify(results.map((r) => r.status + "/" + (r.reason || ""))));
+  assert.equal(results.filter((r) => r.status === "rejected" && r.reason === "replay").length, 3);
+
+  const stateRes = await mk().fetch(new Request("https://demo.example/api/state", { headers: { cookie } }));
+  const state = await stateRes.json();
+  assert.equal(state.sandbox.store.balance_cents, 500_000 - 5_000); // money moved once
+  assert.equal(state.receipts.length, 1);
+  assert.equal(state.sandbox.executions.filter((e) => e.tool === "issue_refund").length, 1);
+});
+
+test("d1 CAS: concurrent seeded first reads create exactly one demo proposal", async () => {
+  const db = makeFakeD1();
+  const mk = () => createWorker({ secret: "test-secret", trustProvider: null, db });
+  const cookie = "sb_session=" + "a".repeat(32);
+  const get = () => mk().fetch(new Request("https://demo.example/api/state", { headers: { cookie } }))
+    .then((r) => r.json());
+  const [s1, s2] = await Promise.all([get(), get()]);
+  assert.equal(s1.proposals.length, 1);
+  assert.equal(s2.proposals.length, 1);
+  assert.equal(s1.proposals[0].id, s2.proposals[0].id); // same seeded card, not two
 });

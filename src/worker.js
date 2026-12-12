@@ -49,6 +49,25 @@ export function createWorker({
 } = {}) {
   const provider = trustProvider === undefined ? wellknownProvider() : trustProvider;
   const sessions = new Map(); // id -> { handleApi, lastSeen }
+  let versionColumnReady = null; // promise, once per isolate
+
+  // D1 snapshots carry a version column for compare-and-swap writes.
+  // Older deployments created sessions(id, state, updated_at) without it;
+  // add it in place (existing rows default to version 0). Without CAS,
+  // two isolates could both read one snapshot, both execute the same
+  // seal, and both write back — single-use would not hold in deployment.
+  function ensureVersionColumn() {
+    if (!versionColumnReady) {
+      versionColumnReady = (async () => {
+        try {
+          await db.prepare("ALTER TABLE sessions ADD COLUMN version INTEGER NOT NULL DEFAULT 0").run();
+        } catch (err) {
+          if (!/duplicate column|already exists/i.test(String(err.message || err))) throw err;
+        }
+      })();
+    }
+    return versionColumnReady;
+  }
 
   function sweep(t) {
     for (const [id, s] of sessions) {
@@ -98,35 +117,67 @@ export function createWorker({
           catch { return Response.json({ error: "invalid JSON body" }, { status: 400, headers }); }
         }
       }
-      if (db && url.pathname.startsWith("/api/")) {
-        if (!secret) {
-          // No env secret: share one generated secret via D1 so seals made
-          // on one isolate verify on another. Never a known default.
-          const srow = await db.prepare("SELECT state FROM sessions WHERE id = ?").bind("__secret__").first();
-          if (srow) bucket.gate.secret = srow.state;
-          else {
-            await db.prepare("INSERT OR IGNORE INTO sessions (id, state, updated_at) VALUES (?, ?, ?)")
-              .bind("__secret__", bucket.gate.secret, t).run();
-            const again = await db.prepare("SELECT state FROM sessions WHERE id = ?").bind("__secret__").first();
-            if (again) bucket.gate.secret = again.state;
-          }
+      const headersIn = Object.fromEntries(request.headers);
+      if (!(db && url.pathname.startsWith("/api/"))) {
+        const result = await bucket.handleApi(request.method, url.pathname, body, headersIn);
+        if (result) return Response.json(result.body, { status: result.status, headers });
+        return Response.json({ error: "not found" }, { status: 404, headers });
+      }
+      await ensureVersionColumn();
+      if (!secret) {
+        // No env secret: share one generated secret via D1 so seals made
+        // on one isolate verify on another. Never a known default.
+        const srow = await db.prepare("SELECT state FROM sessions WHERE id = ?").bind("__secret__").first();
+        if (srow) bucket.gate.secret = srow.state;
+        else {
+          await db.prepare("INSERT OR IGNORE INTO sessions (id, state, updated_at, version) VALUES (?, ?, ?, 0)")
+            .bind("__secret__", bucket.gate.secret, t).run();
+          const again = await db.prepare("SELECT state FROM sessions WHERE id = ?").bind("__secret__").first();
+          if (again) bucket.gate.secret = again.state;
         }
-        const row = await db.prepare("SELECT state FROM sessions WHERE id = ?").bind(id).first();
+      }
+      // Compare-and-swap loop: read snapshot+version, run the request
+      // against that snapshot, write back only WHERE version still
+      // matches. On conflict another isolate committed first, so re-read
+      // and re-run the whole request against the winning state — e.g. a
+      // concurrent second execution of one seal re-reads seal.used=true
+      // and is rejected as replay instead of executing twice. Side
+      // effects of a losing attempt live only in this isolate's discarded
+      // gate copy (built-in sandbox); the persisted state moves once.
+      // Bounded, but generous: even replay rejections append audit
+      // entries, so N concurrent attempts need up to N CAS rounds.
+      const MAX_ATTEMPTS = 10;
+      for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+        const row = await db.prepare("SELECT state, version FROM sessions WHERE id = ?").bind(id).first();
         if (row) bucket.gate.restore(row.state);
         else bucket.gate.reset();
+        const result = await bucket.handleApi(request.method, url.pathname, body, headersIn);
+        if (!result) return Response.json({ error: "not found" }, { status: 404, headers });
+        // Persist on reads too: GET /api/state may seed the demo proposal,
+        // and it must survive landing on another isolate (seeded write
+        // goes through the same CAS). Unchanged snapshots skip the write.
+        const nextState = bucket.gate.serialize();
+        if (row && nextState === row.state) {
+          return Response.json(result.body, { status: result.status, headers });
+        }
+        let write;
+        if (row) {
+          write = await db.prepare(
+            "UPDATE sessions SET state = ?, updated_at = ?, version = version + 1 WHERE id = ? AND version = ?"
+          ).bind(nextState, t, id, row.version ?? 0).run();
+        } else {
+          write = await db.prepare(
+            "INSERT OR IGNORE INTO sessions (id, state, updated_at, version) VALUES (?, ?, ?, 1)"
+          ).bind(id, nextState, t).run();
+        }
+        const changes = write?.meta?.changes ?? write?.changes ?? 0;
+        if (changes > 0) return Response.json(result.body, { status: result.status, headers });
+        // Lost the race: jitter, then re-read the winner's snapshot and retry.
+        await new Promise((r) => setTimeout(r, Math.random() * 10 * attempt));
       }
-      const headersIn = Object.fromEntries(request.headers);
-      const result = await bucket.handleApi(request.method, url.pathname, body, headersIn);
-      // Persist on reads too: GET /api/state may seed the demo proposal,
-      // and it must survive landing on another isolate.
-      if (db && url.pathname.startsWith("/api/") && result) {
-        await db.prepare(
-          "INSERT INTO sessions (id, state, updated_at) VALUES (?, ?, ?) " +
-          "ON CONFLICT(id) DO UPDATE SET state = excluded.state, updated_at = excluded.updated_at"
-        ).bind(id, bucket.gate.serialize(), t).run();
-      }
-      if (result) return Response.json(result.body, { status: result.status, headers });
-      return Response.json({ error: "not found" }, { status: 404, headers });
+      return Response.json(
+        { error: "concurrent update conflict: session changed under this request; retry" },
+        { status: 409, headers });
     } catch (err) {
       return Response.json({ error: String(err.message || err) }, { status: 400, headers });
     }

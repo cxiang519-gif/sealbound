@@ -52,6 +52,7 @@
   <div>
     <h1>Seal<span>bound</span></h1>
     <p class="tagline">Approve the exact action. Verify the actual outcome. Keep the receipt.</p>
+    <p class="tagline"><strong>Seven built-in scenarios</strong> (lookup, refund, delete, email, record update, transfer, forbidden purge) · <strong>any HTTP API by declarative config</strong> · <strong>67 automated tests</strong> · red-team validated over MCP</p>
   </div>
   <div class="row">
     <button id="reset">Reset sandbox</button>
@@ -68,11 +69,11 @@
       <p class="muted" id="demo-mode-note"></p>
       <div class="row"><button id="agent-lookup">1 · Look up order ord_1001 (read-only)</button></div>
       <div class="row"><button id="agent-refund" class="primary">2 · Request $50.00 refund</button></div>
-      <div class="row"><button id="agent-delete">Request file deletion</button></div>
-      <div class="row"><button id="agent-email">Request sending an email</button></div>
-      <div class="row"><button id="agent-record">Request customer record update</button></div>
-      <div class="row"><button id="agent-transfer">Request $200.00 account transfer</button></div>
-      <div class="row"><button id="agent-purge" class="danger">Try forbidden: purge database</button></div>
+      <div class="row"><button id="agent-delete">3 · Request file deletion</button></div>
+      <div class="row"><button id="agent-email">4 · Request sending an email</button></div>
+      <div class="row"><button id="agent-record">5 · Request customer record update</button></div>
+      <div class="row"><button id="agent-transfer">6 · Request $200.00 account transfer</button></div>
+      <div class="row"><button id="agent-purge" class="danger">7 · Try forbidden: purge database</button></div>
       <div id="agent-out" class="log"></div>
     </section>
 
@@ -90,7 +91,7 @@
   <div>
     <section>
       <h2>Approval inbox</h2>
-      <div id="inbox"><p class="empty">No pending approvals. Ask the agent to request a refund.</p></div>
+      <div id="inbox"><p class="empty">No pending approvals. Use the scripted-agent buttons (1–7) to request a refund, deletion, email, record update, or transfer.</p></div>
     </section>
     <section>
       <h2>Receipts</h2>
@@ -214,7 +215,7 @@ function renderInbox() {
   const approved = state.proposals.filter((p) => p.status === "approved" && sealsByProposal[p.id]);
   const box = $("#inbox");
   if (!pending.length && !approved.length) {
-    box.innerHTML = '<p class="empty">No pending approvals. Ask the agent to request a refund.</p>';
+    box.innerHTML = '<p class="empty">No pending approvals. Use the scripted-agent buttons (1–7) to request a refund, deletion, email, record update, or transfer.</p>';
     return;
   }
   box.innerHTML = "";

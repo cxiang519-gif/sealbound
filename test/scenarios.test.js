@@ -188,3 +188,65 @@ test("scenarios: Wellknown needs mapped for the new tools", () => {
     assert.ok(TOOL_NEEDS[tool].length > 0);
   }
 });
+
+test("claim: transfer hitchhiking — another transfer to the expected state cannot verify", async () => {
+  const g = gate();
+  const args = { from_account: "acct_ops", to_account: "acct_vendor", amount_cents: 20_000 };
+  const victim = await g.propose({ tool: "transfer_funds", args, agent: "a" });
+  // Someone else legitimately moves the world to exactly victim's expected state.
+  const other = await g.propose({ tool: "transfer_funds", args, agent: "b" });
+  const done = await approveAndExecute(g, other.proposal);
+  assert.equal(done.verification.verdict, "verified");
+  assert.equal(g.sandbox.accounts.acct_ops.balance_cents, 80_000); // expected state reached
+  const claim = await g.claimCompletion({ proposal_id: victim.proposal.id, claim: "Transfer done." });
+  assert.equal(claim.verification.verdict, "false");
+  assert.match(claim.verification.note, /no execution record bound to this proposal/);
+  const bound = claim.verification.checks.find((c) => c.name === "execution record bound to this proposal");
+  assert.equal(bound.ok, false);
+});
+
+test("claim: record-update hitchhiking cannot verify; honest execution claim verifies with record version", async () => {
+  const g = gate();
+  const args = { customer_id: "cust_ada", field: "tier", value: "premium" };
+  const victim = await g.propose({ tool: "update_record", args, agent: "a" });
+  const other = await g.propose({ tool: "update_record", args, agent: "b" });
+  await approveAndExecute(g, other.proposal);
+  assert.equal(g.sandbox.customers.cust_ada.tier, "premium");
+  assert.equal(g.sandbox.customers.cust_ada.record_version, victim.proposal.expected_effect.record_version_after);
+  const claim = await g.claimCompletion({ proposal_id: victim.proposal.id, claim: "Upgraded." });
+  assert.equal(claim.verification.verdict, "false");
+
+  const g2 = gate();
+  const honest = await g2.propose({ tool: "update_record", args, agent: "a" });
+  const done = await approveAndExecute(g2, honest.proposal);
+  assert.equal(done.execution.record_version, 2);
+  const honestClaim = await g2.claimCompletion({ proposal_id: honest.proposal.id, claim: "Upgraded." });
+  assert.equal(honestClaim.verification.verdict, "verified");
+});
+
+test("claim: refund and deletion hitchhiking cannot verify; honest transfer claim verifies", async () => {
+  const g = gate();
+  const refundArgs = { order_id: "ord_1001", amount_cents: 5000 };
+  const victimRefund = await g.propose({ tool: "issue_refund", args: refundArgs, agent: "a" });
+  const otherRefund = await g.propose({ tool: "issue_refund", args: refundArgs, agent: "b" });
+  await approveAndExecute(g, otherRefund.proposal);
+  const refundClaim = await g.claimCompletion({ proposal_id: victimRefund.proposal.id, claim: "Refunded." });
+  assert.equal(refundClaim.verification.verdict, "false");
+
+  const deleteArgs = { paths: ["notes/keep-me.txt"] };
+  const victimDelete = await g.propose({ tool: "delete_files", args: deleteArgs, agent: "a" });
+  const otherDelete = await g.propose({ tool: "delete_files", args: deleteArgs, agent: "b" });
+  await approveAndExecute(g, otherDelete.proposal);
+  const deleteClaim = await g.claimCompletion({ proposal_id: victimDelete.proposal.id, claim: "Deleted." });
+  assert.equal(deleteClaim.verification.verdict, "false");
+
+  const transfer = await g.propose({
+    tool: "transfer_funds",
+    args: { from_account: "acct_ops", to_account: "acct_vendor", amount_cents: 10_000 },
+    agent: "a",
+  });
+  const done = await approveAndExecute(g, transfer.proposal);
+  assert.equal(done.execution.transfer_id, transfer.proposal.expected_effect.intent_id);
+  const transferClaim = await g.claimCompletion({ proposal_id: transfer.proposal.id, claim: "Transferred." });
+  assert.equal(transferClaim.verification.verdict, "verified");
+});

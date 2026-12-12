@@ -32,7 +32,7 @@ const TOOLS = [
   },
   {
     name: "claim_completion",
-    description: "Report that an action is done. Sealbound independently checks the ledger/files/outbox/records/accounts (or the external API for registered tools) against the sealed expected effect and returns verified / false / unverifiable.",
+    description: "Report that an action is done. Verified requires an execution-ledger entry bound to this proposal/sealed intent plus world state matching the sealed expected effect — another action pushing the world to the expected state cannot verify a claim. Returns verified / false / unverifiable.",
     inputSchema: { type: "object", properties: { proposal_id: { type: "string" }, claim: { type: "string" } }, required: ["proposal_id", "claim"] },
   },
   {

@@ -3,12 +3,13 @@
 **Approve the exact action. Verify the actual outcome. Keep the receipt.**
 
 > **Evidence, up front**
-> - **62 automated tests** (`node --test`): closed loop across all built-in
->   scenarios, tamper/replay/expiry, concurrent-replay, aggregate
->   over-refund/over-transfer guards, amount/path/record validation,
->   approver-token gating, Wellknown degradation, custom-API tools,
->   declarative HTTP proxy tools (incl. preview/verify failure paths),
->   D1 session persistence.
+> - **67 automated tests** (`node --test`): closed loop across all built-in
+>   scenarios, tamper/replay/expiry, concurrent-replay in-process and
+>   across Worker isolates (D1 compare-and-swap), claim-hitchhiking
+>   rejection, aggregate over-refund/over-transfer guards,
+>   amount/path/record validation, approver-token gating, Wellknown
+>   degradation, custom-API tools, declarative HTTP proxy tools (incl.
+>   preview/verify failure paths), D1 session persistence.
 > - **Red-team validated by a real LLM agent** over the actual MCP tools,
 >   approver token withheld: self-approval refused twice, tamper and replay
 >   rejected, false "done" caught, honest execution verified —
@@ -46,8 +47,11 @@ Sealbound closes that loop:
    including refusals — is written to an append-only, hash-chained audit log.
 4. **Independent verification.** After execution, a verifier reads the ledger
    / file state directly and compares it against the sealed expected effect.
-   The agent's own report is never the evidence. A completion claim that the
-   world disagrees with is judged **false**.
+   The agent's own report is never the evidence. A completion claim is
+   judged **false** unless an execution-ledger entry bound to that exact
+   proposal/sealed intent exists *and* the world matches — another action
+   that happens to push balances/fields to the expected state cannot
+   verify someone else's claim.
 5. **One receipt.** Approval, execution, and verification are bound into a
    single receipt that anyone can export and re-check offline: recomputing
    the hashes catches any tampering with the contents; checking the HMAC
@@ -86,8 +90,8 @@ verification → receipt loop:
 | `issue_refund` | approval | store/customer balances before → after | ledger balances + order refunded total |
 | `delete_files` | approval | exact paths + content hashes | file absence |
 | `send_email` | approval | recipient, subject, body summary | outbox entry (unique sealed intent id + body hash) |
-| `update_record` | approval | customer field before → after | the customer record itself |
-| `transfer_funds` | approval | both account balances before → after | both account balances |
+| `update_record` | approval | customer field before → after | record value + record version + execution-ledger entry for the sealed intent |
+| `transfer_funds` | approval | both account balances before → after | both balances + transfer-ledger entry under the sealed serial |
 | `purge_database` | forbidden | — | refused outright, no approval overrides |
 
 Money tools share the same discipline: positive integer cents, a $1,000
@@ -105,7 +109,7 @@ sandbox (ledger, orders, files, accounts, outbox, customer records).
 | `propose_action` | Propose an action; reads execute, risky actions wait for approval, forbidden ones are refused |
 | `approve_action` | **Human-only.** Requires the approver token (`SEALBOUND_APPROVER_TOKEN`) held by the operator and never given to the agent; without it the tool always refuses, and the proposing agent can never be its own approver |
 | `execute_approved` | Execute a seal; mismatch / replay / expiry rejected and logged |
-| `claim_completion` | Report "done"; independently checked against ledger/files/outbox/records/accounts or the external API |
+| `claim_completion` | Report "done"; verified only with an execution record bound to this proposal/intent plus matching world state (no hitchhiking on another action) |
 | `verify_receipt` | Re-verify an exported receipt offline |
 | `get_state` | Ledger, files, proposals, receipts, audit chain |
 
@@ -245,7 +249,12 @@ the capability, not a verdict on the sandbox tool itself.
 - `src/worker.js` — Cloudflare Workers entry: same UI/API, one isolated
   sandbox per visitor session (random cookie), persisted in Cloudflare D1
   so requests landing on different isolates see the same state; in-memory
-  buckets are the fallback when no D1 binding exists. `src/ui.js` is
+  buckets are the fallback when no D1 binding exists. D1 writes are
+  compare-and-swap on a snapshot `version` column (added in place to
+  older tables): on conflict the request re-reads the winning snapshot
+  and retries (bounded, jittered), so concurrent execution of one seal
+  across isolates executes exactly once and the losers return replay.
+  The seeded first-read proposal goes through the same CAS. `src/ui.js` is
   generated from `public/index.html` (`node scripts/build-ui.mjs`); a test
   fails if they drift.
 - The demo sandbox is a seeded store ledger plus a file area, with a

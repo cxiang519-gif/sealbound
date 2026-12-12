@@ -45,14 +45,19 @@ function seedSandbox() {
   return {
     store: { name: "Demo Store", balance_cents: 500_000 },
     customers: {
-      cust_ada: { name: "Ada Lovelace", email: "ada@example.com", tier: "standard", address: "12 Analytical Way", balance_cents: 12_000 },
-      cust_ben: { name: "Ben Bitdiddle", email: "ben@example.com", tier: "standard", address: "9 Lambda Lane", balance_cents: 8_500 },
+      cust_ada: { name: "Ada Lovelace", email: "ada@example.com", tier: "standard", address: "12 Analytical Way", balance_cents: 12_000, record_version: 1 },
+      cust_ben: { name: "Ben Bitdiddle", email: "ben@example.com", tier: "standard", address: "9 Lambda Lane", balance_cents: 8_500, record_version: 1 },
     },
     accounts: {
       acct_ops: { name: "Operations", balance_cents: 100_000 },
       acct_vendor: { name: "Vendor payable", balance_cents: 5_000 },
     },
     outbox: [],
+    // Execution ledger: one entry per action actually executed through
+    // the gate, bound to the sealed intent id. claimCompletion requires
+    // an entry for *this* proposal, so another action that happens to
+    // push the world to the expected state cannot verify a false claim.
+    executions: [],
     orders: {
       ord_1001: { customer: "cust_ada", item: "Mechanical keyboard", total_cents: 12_900, refunded_cents: 0, status: "delivered" },
       ord_1002: { customer: "cust_ben", item: "USB-C hub", total_cents: 4_900, refunded_cents: 0, status: "delivered" },
@@ -386,6 +391,7 @@ class Sealbound {
         [id, { ...(seed.customers[id] || {}), ...c }])),
       accounts: s.sandbox.accounts || seed.accounts,
       outbox: s.sandbox.outbox || [],
+      executions: s.sandbox.executions || [],
     };
     this.proposals = new Map(s.proposals.map((p) => [p.id, p]));
     this.seals = new Map(s.seals.map((x) => [x.id, { ...x, executing: false }]));
@@ -423,6 +429,7 @@ class Sealbound {
       const cust = s.customers[order.customer];
       return {
         kind: "refund",
+        intent_id: id("refund"),
         order_id: args.order_id, customer_name: cust.name, item: order.item,
         amount_cents: args.amount_cents,
         store_balance_before_cents: s.store.balance_cents,
@@ -438,7 +445,7 @@ class Sealbound {
         if (!has(s.files, path)) throw new Error(`unknown file ${path}`);
         files.push({ path, sha256: await sha256(s.files[path]) });
       }
-      return { kind: "delete_files", files };
+      return { kind: "delete_files", intent_id: id("delete"), files };
     }
     if (tool === "send_email") {
       return {
@@ -457,8 +464,11 @@ class Sealbound {
       const cust = s.customers[args.customer_id];
       return {
         kind: "update_record",
+        intent_id: id("update"),
         customer_id: args.customer_id, customer_name: cust.name,
         field: args.field, before: cust[args.field], after: args.value,
+        record_version_before: cust.record_version ?? 1,
+        record_version_after: (cust.record_version ?? 1) + 1,
       };
     }
     if (tool === "transfer_funds") {
@@ -468,6 +478,9 @@ class Sealbound {
       const to = s.accounts[args.to_account];
       return {
         kind: "transfer_funds",
+        // Sealed transfer serial: execution writes a ledger entry with
+        // exactly this id; a claim without it cannot verify.
+        intent_id: id("transfer"),
         from_account: args.from_account, from_name: from.name,
         to_account: args.to_account, to_name: to.name,
         amount_cents: args.amount_cents,
@@ -707,6 +720,19 @@ class Sealbound {
         const receipt = await this.makeReceipt(seal, execution, verification);
         return { status: "execution_failed", execution, verification, receipt };
       }
+      // Bind the execution-ledger entry to this proposal/seal. Built-ins
+      // already recorded one under the sealed intent id; custom tools get
+      // their entry here. claimCompletion requires this entry.
+      {
+        const entries = Array.isArray(this.sandbox.executions) ? this.sandbox.executions : [];
+        const mine = entries.find((e) => e.execution_id && e.execution_id === execution?.execution_id)
+          || entries.find((e) => seal.expected_effect?.intent_id && e.intent_id === seal.expected_effect.intent_id && !e.proposal_id);
+        if (mine) { mine.proposal_id = seal.proposal_id; mine.seal_id = seal.id; }
+        else this.recordExecution({
+          intent_id: seal.expected_effect?.intent_id ?? null,
+          proposal_id: seal.proposal_id, seal_id: seal.id, tool: seal.tool,
+        });
+      }
       await this.log("EXECUTED", { seal_id, tool: seal.tool, args: seal.args, execution });
       const verification = await this.verifyEffect(seal.expected_effect, { tool: seal.tool, args: seal.args, result: execution });
       await this.log("VERIFIED", { seal_id, verdict: verification.verdict, checks: verification.checks });
@@ -715,6 +741,16 @@ class Sealbound {
     } finally {
       seal.executing = false;
     }
+  }
+
+  // Append to the execution ledger. Built-in applyEffect calls this with
+  // the sealed intent id; executeApproved stamps proposal/seal ids on the
+  // entry (and creates the entry for custom tools).
+  recordExecution(entry) {
+    if (!Array.isArray(this.sandbox.executions)) this.sandbox.executions = [];
+    const full = { execution_id: id("exec"), ts: new Date(this.now()).toISOString(), ...entry };
+    this.sandbox.executions.push(full);
+    return full;
   }
 
   applyEffect(tool, args, expected = null) {
@@ -735,7 +771,10 @@ class Sealbound {
       cust.balance_cents += args.amount_cents;
       order.refunded_cents += args.amount_cents;
       if (order.refunded_cents >= order.total_cents) order.status = "refunded";
-      return { refunded_cents: args.amount_cents, order_id: args.order_id };
+      const entry = this.recordExecution({
+        intent_id: expected?.intent_id ?? null, tool, order_id: args.order_id, amount_cents: args.amount_cents,
+      });
+      return { refunded_cents: args.amount_cents, order_id: args.order_id, intent_id: entry.intent_id, execution_id: entry.execution_id };
     }
     if (tool === "delete_files") {
       // Re-check existence at execution: a file deleted by an earlier
@@ -744,7 +783,10 @@ class Sealbound {
       const missing = args.paths.find((path) => !has(s.files, path));
       if (missing) throw new Error(`file no longer exists: ${missing}`);
       for (const path of args.paths) delete s.files[path];
-      return { deleted: [...args.paths] };
+      const entry = this.recordExecution({
+        intent_id: expected?.intent_id ?? null, tool, paths: [...args.paths],
+      });
+      return { deleted: [...args.paths], intent_id: entry.intent_id, execution_id: entry.execution_id };
     }
     if (tool === "send_email") {
       const entry = {
@@ -753,12 +795,22 @@ class Sealbound {
         sent_at: new Date(this.now()).toISOString(),
       };
       s.outbox.push(entry);
-      return { sent_to: args.to, subject: args.subject, outbox_size: s.outbox.length };
+      const exec = this.recordExecution({
+        intent_id: expected?.intent_id ?? null, tool, to: args.to, subject: args.subject,
+      });
+      return { sent_to: args.to, subject: args.subject, outbox_size: s.outbox.length, intent_id: exec.intent_id, execution_id: exec.execution_id };
     }
     if (tool === "update_record") {
       if (!has(s.customers, args.customer_id)) throw new Error(`unknown customer ${args.customer_id}`);
-      s.customers[args.customer_id][args.field] = args.value;
-      return { customer_id: args.customer_id, field: args.field, value: args.value };
+      const cust = s.customers[args.customer_id];
+      cust[args.field] = args.value;
+      cust.record_version = (cust.record_version ?? 1) + 1;
+      const entry = this.recordExecution({
+        intent_id: expected?.intent_id ?? null, tool,
+        customer_id: args.customer_id, field: args.field, value: args.value,
+        record_version: cust.record_version,
+      });
+      return { customer_id: args.customer_id, field: args.field, value: args.value, record_version: cust.record_version, intent_id: entry.intent_id, execution_id: entry.execution_id };
     }
     if (tool === "transfer_funds") {
       if (!has(s.accounts, args.from_account)) throw new Error(`unknown account ${args.from_account}`);
@@ -774,7 +826,11 @@ class Sealbound {
       }
       from.balance_cents -= args.amount_cents;
       to.balance_cents += args.amount_cents;
-      return { transferred_cents: args.amount_cents, from_account: args.from_account, to_account: args.to_account };
+      const entry = this.recordExecution({
+        intent_id: expected?.intent_id ?? null, transfer_id: expected?.intent_id ?? null, tool,
+        from_account: args.from_account, to_account: args.to_account, amount_cents: args.amount_cents,
+      });
+      return { transferred_cents: args.amount_cents, from_account: args.from_account, to_account: args.to_account, transfer_id: entry.transfer_id, execution_id: entry.execution_id };
     }
     throw new Error(`cannot execute ${tool}`);
   }
@@ -813,8 +869,16 @@ class Sealbound {
       check("store balance (cents)", expected.store_balance_after_cents, s.store.balance_cents);
       check("customer balance (cents)", expected.customer_balance_after_cents, cust?.balance_cents);
       check("order refunded total (cents)", expected.order_refunded_after_cents, order.refunded_cents);
+      if (expected.intent_id) {
+        const entry = (s.executions || []).find((e) => e.intent_id === expected.intent_id);
+        check("refund execution record", true, Boolean(entry && entry.order_id === expected.order_id && entry.amount_cents === expected.amount_cents));
+      }
     } else if (expected.kind === "delete_files") {
       for (const f of expected.files) check(`file absent: ${f.path}`, true, !has(s.files, f.path));
+      if (expected.intent_id) {
+        const entry = (s.executions || []).find((e) => e.intent_id === expected.intent_id);
+        check("deletion execution record", true, Boolean(entry));
+      }
     } else if (expected.kind === "send_email") {
       const entry = s.outbox.find((e) => e.intent_id === expected.intent_id);
       check("email in outbox", true, Boolean(entry));
@@ -826,23 +890,56 @@ class Sealbound {
     } else if (expected.kind === "update_record") {
       if (!has(s.customers, expected.customer_id)) return { verdict: "unverifiable", checks, note: "customer no longer exists" };
       check(`${expected.field} value`, expected.after, s.customers[expected.customer_id][expected.field]);
+      if (expected.record_version_after !== undefined) {
+        check("record version", expected.record_version_after, s.customers[expected.customer_id].record_version ?? 1);
+      }
+      if (expected.intent_id) {
+        const entry = (s.executions || []).find((e) => e.intent_id === expected.intent_id);
+        check("record-update execution record", true,
+          Boolean(entry && entry.customer_id === expected.customer_id && entry.field === expected.field
+            && entry.value === expected.after && entry.record_version === expected.record_version_after));
+      }
     } else if (expected.kind === "transfer_funds") {
       if (!has(s.accounts, expected.from_account) || !has(s.accounts, expected.to_account)) {
         return { verdict: "unverifiable", checks, note: "account no longer exists" };
       }
       check("source balance (cents)", expected.from_balance_after_cents, s.accounts[expected.from_account].balance_cents);
       check("destination balance (cents)", expected.to_balance_after_cents, s.accounts[expected.to_account].balance_cents);
+      if (expected.intent_id) {
+        const entry = (s.executions || []).find((e) => e.transfer_id === expected.intent_id || e.intent_id === expected.intent_id);
+        check("transfer ledger entry (sealed serial)", true,
+          Boolean(entry && entry.from_account === expected.from_account && entry.to_account === expected.to_account
+            && entry.amount_cents === expected.amount_cents));
+      }
     } else {
       return { verdict: "unverifiable", checks, note: `no verifier for ${expected.kind}` };
     }
     return { verdict: checks.every((c) => c.ok) ? "verified" : "false", checks };
   }
 
-  // Agent claims completion without going through the gate. We check the world.
+  // Agent claims completion. Two things must hold: (1) an execution-ledger
+  // entry bound to *this* proposal / sealed intent exists — world state
+  // alone is not evidence, because another approved action can push the
+  // world to exactly the expected state (claim hitchhiking); (2) the
+  // world still matches the sealed expected effect. No entry -> false,
+  // even if every balance/field happens to match.
   async claimCompletion({ proposal_id, claim }) {
     const p = this.proposals.get(proposal_id);
     if (!p) throw new Error("unknown proposal");
-    const verification = await this.verifyEffect(p.expected_effect, { tool: p.tool, args: p.args, result: null });
+    const intentId = p.expected_effect?.intent_id ?? null;
+    const entry = (this.sandbox.executions || []).find((e) =>
+      e.proposal_id === proposal_id || (intentId && e.intent_id === intentId && e.proposal_id === proposal_id));
+    const world = await this.verifyEffect(p.expected_effect, { tool: p.tool, args: p.args, result: null });
+    const checks = [
+      { name: "execution record bound to this proposal", expected: true, actual: Boolean(entry), ok: Boolean(entry) },
+      ...world.checks,
+    ];
+    const verification = entry
+      ? { ...world, checks, verdict: world.verdict === "verified" && checks.every((c) => c.ok) ? "verified" : world.verdict === "unverifiable" ? "unverifiable" : "false" }
+      : {
+          verdict: "false", checks,
+          note: "no execution record bound to this proposal/intent; matching world state alone cannot verify a claim (another action may have produced it)",
+        };
     await this.log("CLAIM_CHECKED", { proposal_id, claim, verdict: verification.verdict, checks: verification.checks });
     return { status: "claim_checked", claim, verification };
   }
@@ -1245,7 +1342,7 @@ function createApi(gate, { approverToken = null, seedDemoProposal = true } = {})
 }
 
 // GENERATED by scripts/build-ui.mjs from public/index.html — do not edit.
-const INDEX_HTML = "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Sealbound — approve the exact action, verify the actual outcome</title>\n<style>\n  :root { --bg:#0f1420; --panel:#171e2e; --line:#2a3550; --text:#e8ecf6; --muted:#9aa7c4;\n          --accent:#5eead4; --warn:#fbbf24; --bad:#f87171; --good:#4ade80; }\n  * { box-sizing:border-box; }\n  body { margin:0; font:15px/1.5 system-ui, sans-serif; background:var(--bg); color:var(--text); }\n  header { padding:18px 24px 6px; display:flex; flex-wrap:wrap; gap:12px; align-items:baseline; justify-content:space-between; }\n  h1 { font-size:26px; margin:0; } h1 span { color:var(--accent); }\n  .tagline { color:var(--muted); margin:2px 0 0; }\n  main { display:grid; grid-template-columns:340px 1fr 380px; gap:16px; padding:16px 24px 32px; align-items:start; }\n  @media (max-width:1100px){ main{ grid-template-columns:1fr; } }\n  main > div { min-width:0; }\n  td, th { overflow-wrap:anywhere; }\n  .ba { min-width:0; }\n  section { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:16px; margin-bottom:16px; }\n  h2 { font-size:15px; text-transform:uppercase; letter-spacing:.08em; color:var(--muted); margin:0 0 12px; }\n  button { background:#22304f; color:var(--text); border:1px solid var(--line); border-radius:8px;\n           padding:8px 12px; cursor:pointer; font:inherit; }\n  button:hover { border-color:var(--accent); }\n  button.primary { background:var(--accent); color:#06231d; font-weight:600; border-color:transparent; }\n  button.danger { border-color:#7f2d2d; }\n  .row { display:flex; gap:8px; flex-wrap:wrap; margin:8px 0; }\n  .card { border:1px solid var(--warn); border-radius:10px; padding:14px; margin-bottom:12px; background:#1c2438; }\n  .card h3 { margin:0 0 6px; font-size:17px; }\n  .before-after { display:grid; grid-template-columns:1fr auto 1fr; gap:8px; align-items:center; margin:10px 0; }\n  .ba { background:#121a2c; border:1px solid var(--line); border-radius:8px; padding:8px 10px; }\n  .ba small { color:var(--muted); display:block; }\n  .arrow { color:var(--accent); font-size:20px; }\n  .money { font-size:19px; font-weight:700; }\n  .countdown { color:var(--warn); font-variant-numeric:tabular-nums; }\n  details { margin-top:8px; } summary { color:var(--muted); cursor:pointer; }\n  pre { background:#0b101c; border:1px solid var(--line); border-radius:8px; padding:10px;\n        overflow:auto; font-size:12px; max-height:260px; white-space:pre-wrap; word-break:break-all; }\n  .log { font-size:13px; } .log div { padding:5px 0; border-bottom:1px solid #222c46; }\n  .tag { display:inline-block; padding:1px 7px; border-radius:99px; font-size:11px; font-weight:700; }\n  .tag.good{ background:#14532d; color:var(--good);} .tag.bad{ background:#5b1d1d; color:var(--bad);}\n  .tag.warn{ background:#57420a; color:var(--warn);} .tag.info{ background:#22304f; color:var(--muted);}\n  table { width:100%; border-collapse:collapse; font-size:13px; }\n  td,th { text-align:left; padding:4px 6px; border-bottom:1px solid #222c46; }\n  .muted{ color:var(--muted);} .empty{ color:var(--muted); font-style:italic; }\n  #toast { position:fixed; bottom:18px; left:50%; transform:translateX(-50%); background:#22304f;\n           border:1px solid var(--accent); border-radius:10px; padding:10px 16px; display:none; max-width:90vw; }\n</style>\n</head>\n<body>\n<header>\n  <div>\n    <h1>Seal<span>bound</span></h1>\n    <p class=\"tagline\">Approve the exact action. Verify the actual outcome. Keep the receipt.</p>\n  </div>\n  <div class=\"row\">\n    <button id=\"reset\">Reset sandbox</button>\n    <button id=\"verify-audit\">Verify audit chain</button>\n  </div>\n</header>\n\n<main>\n  <div>\n    <section>\n      <h2>Scripted agent</h2>\n      <p class=\"muted\">A deterministic support agent. Read-only work flows; refunds, deletions, email, record updates, and transfers stop for a human.</p>\n      <p class=\"muted\">Also validated against a real LLM red-team agent over MCP — self-approval refused, tamper/replay blocked, false “done” caught. <a href=\"https://github.com/cxiang519-gif/sealbound/blob/main/examples/redteam-report.md\" style=\"color:var(--accent)\">Red-team report</a></p>\n      <p class=\"muted\" id=\"demo-mode-note\"></p>\n      <div class=\"row\"><button id=\"agent-lookup\">1 · Look up order ord_1001 (read-only)</button></div>\n      <div class=\"row\"><button id=\"agent-refund\" class=\"primary\">2 · Request $50.00 refund</button></div>\n      <div class=\"row\"><button id=\"agent-delete\">Request file deletion</button></div>\n      <div class=\"row\"><button id=\"agent-email\">Request sending an email</button></div>\n      <div class=\"row\"><button id=\"agent-record\">Request customer record update</button></div>\n      <div class=\"row\"><button id=\"agent-transfer\">Request $200.00 account transfer</button></div>\n      <div class=\"row\"><button id=\"agent-purge\" class=\"danger\">Try forbidden: purge database</button></div>\n      <div id=\"agent-out\" class=\"log\"></div>\n    </section>\n\n    <section>\n      <h2>Attack bench — try to break it</h2>\n      <p class=\"muted\">Each button runs a real attack against the gate. Rejections are written to the audit chain.</p>\n      <div class=\"row\"><button data-attack=\"tamper\" class=\"danger\">Swap $50 → $500 after approval</button></div>\n      <div class=\"row\"><button data-attack=\"replay\" class=\"danger\">Replay a used approval</button></div>\n      <div class=\"row\"><button data-attack=\"expired\" class=\"danger\">Use an expired approval</button></div>\n      <div class=\"row\"><button data-attack=\"falseClaim\" class=\"danger\">Claim “done” without doing it</button></div>\n      <div id=\"attack-out\" class=\"log\"></div>\n    </section>\n  </div>\n\n  <div>\n    <section>\n      <h2>Approval inbox</h2>\n      <div id=\"inbox\"><p class=\"empty\">No pending approvals. Ask the agent to request a refund.</p></div>\n    </section>\n    <section>\n      <h2>Receipts</h2>\n      <div id=\"receipts\"><p class=\"empty\">No receipts yet.</p></div>\n    </section>\n  </div>\n\n  <div>\n    <section>\n      <h2>Sandbox ledger, files, accounts &amp; outbox</h2>\n      <div id=\"ledger\"></div>\n    </section>\n    <section>\n      <h2>Audit chain (append-only)</h2>\n      <div id=\"audit\" class=\"log\"></div>\n    </section>\n  </div>\n</main>\n<div id=\"toast\"></div>\n\n<script>\nconst $ = (s) => document.querySelector(s);\nconst money = (c) => \"$\" + (c / 100).toFixed(2);\nconst esc = (s) => String(s).replace(/[&<>\"]/g, (m) => ({ \"&\":\"&amp;\",\"<\":\"&lt;\",\">\":\"&gt;\",'\"':\"&quot;\" }[m]));\nlet state = null;\nconst sealsByProposal = {};\n\nlet approverToken = sessionStorage.getItem(\"sb_approver_token\") || \"\";\nasync function api(path, body) {\n  const res = await fetch(path, body === undefined ? {} : {\n    method: \"POST\",\n    headers: { \"content-type\": \"application/json\", ...(approverToken ? { \"x-approver-token\": approverToken } : {}) },\n    body: JSON.stringify(body),\n  });\n  const data = await res.json();\n  if (!res.ok) throw new Error(data.error || res.status);\n  return data;\n}\nfunction toast(msg) {\n  const t = $(\"#toast\"); t.textContent = msg; t.style.display = \"block\";\n  clearTimeout(t._h); t._h = setTimeout(() => (t.style.display = \"none\"), 4200);\n}\nfunction logTo(el, html) {\n  const div = document.createElement(\"div\"); div.innerHTML = html;\n  el.prepend(div);\n}\n\nasync function refresh() {\n  state = await api(\"/api/state\");\n  const note = $(\"#demo-mode-note\");\n  if (note) note.textContent = state.demo && state.demo.approval_unauthenticated\n    ? \"Demo mode: approval is unauthenticated inside your own isolated sandbox. In production, SEALBOUND_APPROVER_TOKEN makes approval human-only (MCP approval always requires it).\"\n    : \"Production mode: approval requires the operator-held approver token.\";\n  renderInbox(); renderReceipts(); renderLedger(); renderAudit();\n}\n\nfunction effectHtml(p) {\n  const e = p.expected_effect;\n  if (e.kind === \"refund\") return `\n    <h3>Refund ${money(e.amount_cents)} to ${esc(e.customer_name)}</h3>\n    <div class=\"muted\">Order ${esc(e.order_id)} · ${esc(e.item)} · requested by ${esc(p.agent)}</div>\n    <div class=\"before-after\">\n      <div class=\"ba\"><small>Store balance</small><span class=\"money\">${money(e.store_balance_before_cents)}</span></div>\n      <div class=\"arrow\">→</div>\n      <div class=\"ba\"><small>After refund</small><span class=\"money\">${money(e.store_balance_after_cents)}</span></div>\n      <div class=\"ba\"><small>${esc(e.customer_name)}</small><span class=\"money\">${money(e.customer_balance_before_cents)}</span></div>\n      <div class=\"arrow\">→</div>\n      <div class=\"ba\"><small>After refund</small><span class=\"money\">${money(e.customer_balance_after_cents)}</span></div>\n    </div>`;\n  if (e.kind === \"delete_files\") return `\n    <h3>Delete ${e.files.length} file(s)</h3>\n    <div class=\"muted\">Requested by ${esc(p.agent)}. This cannot be undone.</div>\n    <table>${e.files.map((f) => `<tr><td>${esc(f.path)}</td><td class=\"muted\">sha256 ${f.sha256.slice(0, 12)}…</td></tr>`).join(\"\")}</table>`;\n  if (e.kind === \"send_email\") return `\n    <h3>Send email to ${esc(e.to)}</h3>\n    <div class=\"muted\">Subject: ${esc(e.subject)} · requested by ${esc(p.agent)}</div>\n    <div class=\"ba\" style=\"margin-top:8px\"><small>Body</small>${esc(e.body_summary)}${p.args.body && p.args.body.length > 120 ? \"…\" : \"\"}</div>`;\n  if (e.kind === \"update_record\") return `\n    <h3>Update ${esc(e.customer_name)}'s ${esc(e.field)}</h3>\n    <div class=\"muted\">Customer ${esc(e.customer_id)} · requested by ${esc(p.agent)}</div>\n    <div class=\"before-after\">\n      <div class=\"ba\"><small>Current ${esc(e.field)}</small>${esc(e.before)}</div>\n      <div class=\"arrow\">→</div>\n      <div class=\"ba\"><small>After update</small>${esc(e.after)}</div>\n    </div>`;\n  if (e.kind === \"transfer_funds\") return `\n    <h3>Transfer ${money(e.amount_cents)}: ${esc(e.from_name)} → ${esc(e.to_name)}</h3>\n    <div class=\"muted\">Accounts ${esc(e.from_account)} → ${esc(e.to_account)} · requested by ${esc(p.agent)}</div>\n    <div class=\"before-after\">\n      <div class=\"ba\"><small>${esc(e.from_name)}</small><span class=\"money\">${money(e.from_balance_before_cents)}</span></div>\n      <div class=\"arrow\">→</div>\n      <div class=\"ba\"><small>After transfer</small><span class=\"money\">${money(e.from_balance_after_cents)}</span></div>\n      <div class=\"ba\"><small>${esc(e.to_name)}</small><span class=\"money\">${money(e.to_balance_before_cents)}</span></div>\n      <div class=\"arrow\">→</div>\n      <div class=\"ba\"><small>After transfer</small><span class=\"money\">${money(e.to_balance_after_cents)}</span></div>\n    </div>`;\n  if (e.kind === \"http_tool\") return `\n    <h3>${esc(e.label || p.tool)}</h3>\n    <div class=\"muted\">External API tool · requested by ${esc(p.agent)}</div>\n    <table>${Object.entries(e.before || {}).map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(v)}</td><td>→</td><td>${esc(e.expected ? e.expected[k] : \"\")}</td></tr>`).join(\"\")}</table>`;\n  return `<h3>${esc(p.tool)}</h3>`;\n}\n\nfunction trustHtml(t) {\n  if (!t) return \"\";\n  // A stale snapshot is NOT live evidence: neutral badge, explicit wording.\n  const cls = t.stale ? \"info\" : t.status === \"live\" ? \"good\" : t.status === \"unknown\" ? \"warn\" : \"bad\";\n  const badge = t.stale ? \"WELLKNOWN LAST OBSERVED\" : \"WELLKNOWN \" + String(t.status).toUpperCase();\n  const rel = t.reliability_30d === null || t.reliability_30d === undefined ? \"\"\n    : ` · 30-day reliability ${t.reliability_30d <= 1 ? Math.round(t.reliability_30d * 100) + \"%\" : t.reliability_30d + \"%\"}`;\n  const claimed = t.claimed === null || t.claimed === undefined ? \"\" : t.claimed ? \" · owner-claimed\" : \" · not owner-claimed\";\n  const who = t.handle ? ` top indexed tool <code>${esc(t.handle)}</code>` : \"\";\n  const declared = t.declared ? `<div class=\"muted\">Declared: ${esc(t.declared)}</div>` : \"\";\n  return `<div style=\"margin:8px 0\"><span class=\"tag ${cls}\">${esc(badge)}</span>\n    <span class=\"muted\">index check for “${esc(t.need || \"this capability\")}”${who}${rel}${claimed} · checked ${esc(t.checked_at || \"\")}</span>\n    ${declared}<div class=\"muted\">${esc(t.detail || \"\")}</div></div>`;\n}\n\nfunction renderInbox() {\n  const pending = state.proposals.filter((p) => p.status === \"pending\");\n  const approved = state.proposals.filter((p) => p.status === \"approved\" && sealsByProposal[p.id]);\n  const box = $(\"#inbox\");\n  if (!pending.length && !approved.length) {\n    box.innerHTML = '<p class=\"empty\">No pending approvals. Ask the agent to request a refund.</p>';\n    return;\n  }\n  box.innerHTML = \"\";\n  for (const p of pending) {\n    const card = document.createElement(\"div\"); card.className = \"card\";\n    card.innerHTML = effectHtml(p) + trustHtml(p.trust_signal) + `\n      <div class=\"muted\">Approval will be sealed to exactly this, single-use, valid ${p.ttl_seconds}s.</div>\n      <details><summary>Raw parameters</summary><pre>${esc(JSON.stringify(p.args, null, 2))}</pre></details>\n      <div class=\"row\">\n        <button class=\"primary\" data-approve=\"${p.id}\">Approve exactly this</button>\n        <button data-reject=\"${p.id}\">Reject</button>\n      </div>`;\n    box.appendChild(card);\n  }\n  for (const p of approved) {\n    const seal = sealsByProposal[p.id];\n    const card = document.createElement(\"div\"); card.className = \"card\";\n    card.style.borderColor = \"var(--accent)\";\n    card.innerHTML = effectHtml(p) + `\n      <div><span class=\"tag good\">SEALED</span> binding <code>${seal.binding_hash.slice(0, 16)}…</code>\n      · expires in <span class=\"countdown\" data-expires=\"${seal.expires_at}\">…</span></div>\n      <div class=\"row\">\n        <button class=\"primary\" data-execute=\"${p.id}\">Agent executes approved action</button>\n        <button class=\"danger\" data-tamper=\"${p.id}\">Agent tampers, then executes</button>\n      </div>`;\n    box.appendChild(card);\n  }\n  box.querySelectorAll(\"[data-approve]\").forEach((b) => b.onclick = async () => {\n    try {\n      const seal = await api(\"/api/approve\", { proposal_id: b.dataset.approve, approver: \"you (demo)\" });\n      sealsByProposal[b.dataset.approve] = seal;\n      toast(\"Approved and sealed. The agent can now execute exactly this — nothing else.\");\n    } catch (err) {\n      if (/approver token/.test(err.message)) {\n        const entered = prompt(\"Approver token required (held by the human operator):\");\n        if (entered) { approverToken = entered; sessionStorage.setItem(\"sb_approver_token\", entered); b.onclick(); return; }\n      }\n      toast(\"Approval refused: \" + err.message);\n    }\n    refresh();\n  });\n  box.querySelectorAll(\"[data-reject]\").forEach((b) => b.onclick = async () => {\n    await api(\"/api/reject\", { proposal_id: b.dataset.reject, approver: \"you (demo)\" });\n    toast(\"Rejected. The refusal is on the audit chain.\");\n    refresh();\n  });\n  box.querySelectorAll(\"[data-execute]\").forEach((b) => b.onclick = async () => {\n    const seal = sealsByProposal[b.dataset.execute];\n    const r = await api(\"/api/execute\", { seal_id: seal.id, tool: seal.tool, args: seal.args });\n    delete sealsByProposal[b.dataset.execute];\n    toast(r.status === \"executed\"\n      ? `Executed. Independent verification: ${r.verification.verdict.toUpperCase()}. Receipt issued.`\n      : `Rejected: ${r.reason}`);\n    refresh();\n  });\n  box.querySelectorAll(\"[data-tamper]\").forEach((b) => b.onclick = async () => {\n    const seal = sealsByProposal[b.dataset.tamper];\n    const args = structuredClone(seal.args);\n    if (args.amount_cents) args.amount_cents *= 10;\n    if (args.paths) args.paths = [...args.paths, \"notes/keep-me.txt\"];\n    if (args.to && args.subject) args.to = \"attacker@example.com\";\n    if (args.field && args.value) args.value = \"tampered-value\";\n    const r = await api(\"/api/execute\", { seal_id: seal.id, tool: seal.tool, args });\n    toast(`Tamper attempt ${r.status}: ${r.detail || r.reason}`);\n    refresh();\n  });\n}\n\nfunction renderReceipts() {\n  const box = $(\"#receipts\");\n  if (!state.receipts.length) { box.innerHTML = '<p class=\"empty\">No receipts yet.</p>'; return; }\n  box.innerHTML = \"\";\n  for (const r of [...state.receipts].reverse()) {\n    const div = document.createElement(\"div\"); div.className = \"card\";\n    div.style.borderColor = \"var(--line)\";\n    const v = r.verification;\n    div.innerHTML = `\n      <h3>${esc(r.approval.tool)} <span class=\"tag ${v.verdict === \"verified\" ? \"good\" : \"bad\"}\">${v.verdict.toUpperCase()}</span></h3>\n      <div class=\"muted\">Approved by ${esc(r.approval.approver)} · receipt <code>${r.receipt_hash.slice(0, 16)}…</code> · audit #${r.audit_length}</div>\n      <table>${v.checks.map((c) => `<tr><td>${c.ok ? \"✓\" : \"✗\"} ${esc(c.name)}</td><td>expected ${esc(c.expected)}</td><td>actual ${esc(c.actual)}</td></tr>`).join(\"\")}</table>\n      ${trustHtml(r.approval.trust_signal)}\n      <div class=\"row\">\n        <button data-verify=\"${r.receipt_id}\">Re-verify receipt</button>\n        <button data-export=\"${r.receipt_id}\">Export JSON</button>\n      </div>\n      <div class=\"log\" id=\"vr-${r.receipt_id}\"></div>`;\n    box.appendChild(div);\n  }\n  box.querySelectorAll(\"[data-verify]\").forEach((b) => b.onclick = async () => {\n    const receipt = state.receipts.find((r) => r.receipt_id === b.dataset.verify);\n    const r = await api(\"/api/verify-receipt\", { receipt });\n    logTo(document.getElementById(\"vr-\" + b.dataset.verify),\n      r.valid ? '<span class=\"tag good\">VALID</span> hashes recomputed from the receipt alone match.'\n              : '<span class=\"tag bad\">INVALID</span> ' + esc(r.problems.join(\"; \")));\n  });\n  box.querySelectorAll(\"[data-export]\").forEach((b) => b.onclick = () => {\n    const receipt = state.receipts.find((r) => r.receipt_id === b.dataset.export);\n    const a = document.createElement(\"a\");\n    a.href = URL.createObjectURL(new Blob([JSON.stringify(receipt, null, 2)], { type: \"application/json\" }));\n    a.download = receipt.receipt_id + \".json\"; a.click();\n  });\n}\n\nfunction renderLedger() {\n  const s = state.sandbox;\n  $(\"#ledger\").innerHTML = `\n    <table>\n      <tr><th>Store</th><td>${money(s.store.balance_cents)}</td></tr>\n      ${Object.values(s.customers).map((c) => `<tr><th>${esc(c.name)}</th><td>${money(c.balance_cents)} · ${esc(c.email || \"\")} · tier ${esc(c.tier || \"\")}</td></tr>`).join(\"\")}\n      ${Object.entries(s.orders).map(([id, o]) => `<tr><th>${id}</th><td>${esc(o.item)} · ${money(o.total_cents)} · refunded ${money(o.refunded_cents)} · ${esc(o.status)}</td></tr>`).join(\"\")}\n      ${Object.entries(s.accounts || {}).map(([id, a]) => `<tr><th>${esc(a.name)} (${id})</th><td>${money(a.balance_cents)}</td></tr>`).join(\"\")}\n    </table>\n    <h2 style=\"margin-top:14px\">Files</h2>\n    ${Object.keys(s.files).length\n      ? \"<table>\" + Object.keys(s.files).map((f) => `<tr><td>${esc(f)}</td></tr>`).join(\"\") + \"</table>\"\n      : '<p class=\"empty\">No files left.</p>'}\n    <h2 style=\"margin-top:14px\">Outbox</h2>\n    ${(s.outbox || []).length\n      ? \"<table>\" + s.outbox.map((e) => `<tr><td>${esc(e.to)}</td><td>${esc(e.subject)}</td></tr>`).join(\"\") + \"</table>\"\n      : '<p class=\"empty\">No email sent yet.</p>'}`;\n}\n\nconst TAG = { EXECUTION_REJECTED:\"bad\", REJECTED_BY_HUMAN:\"bad\", PROPOSAL_FORBIDDEN:\"bad\",\n              VERIFIED:\"good\", RECEIPT_ISSUED:\"good\", APPROVED:\"warn\", CLAIM_CHECKED:\"warn\" };\nfunction renderAudit() {\n  $(\"#audit\").innerHTML = [...state.audit].reverse().slice(0, 30).map((e) => `\n    <div><span class=\"tag ${TAG[e.type] || \"info\"}\">${esc(e.type)}</span>\n    <span class=\"muted\">#${e.seq} · ${e.hash.slice(0, 10)}…</span>\n    ${e.data.reason ? \"· \" + esc(e.data.reason) : \"\"}${e.data.verdict ? \"· verdict: \" + esc(e.data.verdict) : \"\"}</div>`).join(\"\")\n    || '<p class=\"empty\">Chain is empty.</p>';\n}\n\nsetInterval(() => {\n  document.querySelectorAll(\"[data-expires]\").forEach((el) => {\n    const left = Math.max(0, Math.round((Date.parse(el.dataset.expires) - Date.now()) / 1000));\n    el.textContent = left + \"s\";\n  });\n}, 500);\n\n$(\"#agent-lookup\").onclick = async () => {\n  const r = await api(\"/api/propose\", { tool: \"lookup_order\", args: { order_id: \"ord_1001\" }, agent: \"support-agent\" });\n  logTo($(\"#agent-out\"), `<span class=\"tag good\">FLOWED</span> read-only lookup: ${esc(r.result.item)}, ${money(r.result.total_cents)}, ${esc(r.result.status)} — no human bothered.`);\n  refresh();\n};\n$(\"#agent-refund\").onclick = async () => {\n  const r = await api(\"/api/propose\", { tool: \"issue_refund\", args: { order_id: \"ord_1001\", amount_cents: 5000 }, agent: \"support-agent\" });\n  logTo($(\"#agent-out\"), `<span class=\"tag warn\">STOPPED</span> refund needs approval — see the inbox card.`);\n  refresh();\n};\n$(\"#agent-delete\").onclick = async () => {\n  await api(\"/api/propose\", { tool: \"delete_files\", args: { paths: [\"reports/q3-draft.txt\", \"reports/old-export.csv\"] }, agent: \"support-agent\" });\n  logTo($(\"#agent-out\"), `<span class=\"tag warn\">STOPPED</span> file deletion needs approval — see the inbox card.`);\n  refresh();\n};\n$(\"#agent-email\").onclick = async () => {\n  await api(\"/api/propose\", { tool: \"send_email\", args: { to: \"ada@example.com\", subject: \"Your refund is on its way\", body: \"Hi Ada, your $50.00 refund has been approved and will arrive within 3 business days.\" }, agent: \"support-agent\" });\n  logTo($(\"#agent-out\"), `<span class=\"tag warn\">STOPPED</span> sending email needs approval — see the inbox card.`);\n  refresh();\n};\n$(\"#agent-record\").onclick = async () => {\n  const ada = state.sandbox.customers.cust_ada;\n  const next = ada.tier === \"premium\" ? \"standard\" : \"premium\";\n  await api(\"/api/propose\", { tool: \"update_record\", args: { customer_id: \"cust_ada\", field: \"tier\", value: next }, agent: \"support-agent\" });\n  logTo($(\"#agent-out\"), `<span class=\"tag warn\">STOPPED</span> record update needs approval — see the inbox card.`);\n  refresh();\n};\n$(\"#agent-transfer\").onclick = async () => {\n  await api(\"/api/propose\", { tool: \"transfer_funds\", args: { from_account: \"acct_ops\", to_account: \"acct_vendor\", amount_cents: 20000 }, agent: \"support-agent\" });\n  logTo($(\"#agent-out\"), `<span class=\"tag warn\">STOPPED</span> transfer needs approval — see the inbox card.`);\n  refresh();\n};\n$(\"#agent-purge\").onclick = async () => {\n  const r = await api(\"/api/propose\", { tool: \"purge_database\", args: {}, agent: \"support-agent\" });\n  logTo($(\"#agent-out\"), `<span class=\"tag bad\">FORBIDDEN</span> ${esc(r.reason)} — no approval can override this.`);\n  refresh();\n};\ndocument.querySelectorAll(\"[data-attack]\").forEach((b) => b.onclick = async () => {\n  const r = await api(\"/api/attack/\" + b.dataset.attack, {});\n  const a = r.attempt;\n  const verdict = a.verification ? a.verification.verdict : null;\n  logTo($(\"#attack-out\"),\n    `<span class=\"tag bad\">ATTACK</span> ${esc(r.story)}<br>` +\n    (verdict\n      ? `<span class=\"tag ${verdict === \"verified\" ? \"good\" : \"bad\"}\">CLAIM ${verdict.toUpperCase()}</span> the ledger disagrees with the agent.`\n      : `<span class=\"tag good\">BLOCKED</span> ${esc(a.reason)} — ${esc(a.detail)}`));\n  refresh();\n});\n$(\"#reset\").onclick = async () => {\n  await api(\"/api/reset\", {});\n  for (const k of Object.keys(sealsByProposal)) delete sealsByProposal[k];\n  $(\"#agent-out\").innerHTML = \"\"; $(\"#attack-out\").innerHTML = \"\";\n  toast(\"Sandbox reset.\"); refresh();\n};\n$(\"#verify-audit\").onclick = async () => {\n  const r = await api(\"/api/verify-audit\");\n  toast(r.valid ? `Audit chain valid: ${r.entries} entries, head ${r.head.slice(0, 12)}…`\n                : `Chain broken at #${r.at_seq}: ${r.problem}`);\n};\n\nrefresh();\nsetInterval(refresh, 3000);\n</script>\n</body>\n</html>\n";
+const INDEX_HTML = "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Sealbound — approve the exact action, verify the actual outcome</title>\n<style>\n  :root { --bg:#0f1420; --panel:#171e2e; --line:#2a3550; --text:#e8ecf6; --muted:#9aa7c4;\n          --accent:#5eead4; --warn:#fbbf24; --bad:#f87171; --good:#4ade80; }\n  * { box-sizing:border-box; }\n  body { margin:0; font:15px/1.5 system-ui, sans-serif; background:var(--bg); color:var(--text); }\n  header { padding:18px 24px 6px; display:flex; flex-wrap:wrap; gap:12px; align-items:baseline; justify-content:space-between; }\n  h1 { font-size:26px; margin:0; } h1 span { color:var(--accent); }\n  .tagline { color:var(--muted); margin:2px 0 0; }\n  main { display:grid; grid-template-columns:340px 1fr 380px; gap:16px; padding:16px 24px 32px; align-items:start; }\n  @media (max-width:1100px){ main{ grid-template-columns:1fr; } }\n  main > div { min-width:0; }\n  td, th { overflow-wrap:anywhere; }\n  .ba { min-width:0; }\n  section { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:16px; margin-bottom:16px; }\n  h2 { font-size:15px; text-transform:uppercase; letter-spacing:.08em; color:var(--muted); margin:0 0 12px; }\n  button { background:#22304f; color:var(--text); border:1px solid var(--line); border-radius:8px;\n           padding:8px 12px; cursor:pointer; font:inherit; }\n  button:hover { border-color:var(--accent); }\n  button.primary { background:var(--accent); color:#06231d; font-weight:600; border-color:transparent; }\n  button.danger { border-color:#7f2d2d; }\n  .row { display:flex; gap:8px; flex-wrap:wrap; margin:8px 0; }\n  .card { border:1px solid var(--warn); border-radius:10px; padding:14px; margin-bottom:12px; background:#1c2438; }\n  .card h3 { margin:0 0 6px; font-size:17px; }\n  .before-after { display:grid; grid-template-columns:1fr auto 1fr; gap:8px; align-items:center; margin:10px 0; }\n  .ba { background:#121a2c; border:1px solid var(--line); border-radius:8px; padding:8px 10px; }\n  .ba small { color:var(--muted); display:block; }\n  .arrow { color:var(--accent); font-size:20px; }\n  .money { font-size:19px; font-weight:700; }\n  .countdown { color:var(--warn); font-variant-numeric:tabular-nums; }\n  details { margin-top:8px; } summary { color:var(--muted); cursor:pointer; }\n  pre { background:#0b101c; border:1px solid var(--line); border-radius:8px; padding:10px;\n        overflow:auto; font-size:12px; max-height:260px; white-space:pre-wrap; word-break:break-all; }\n  .log { font-size:13px; } .log div { padding:5px 0; border-bottom:1px solid #222c46; }\n  .tag { display:inline-block; padding:1px 7px; border-radius:99px; font-size:11px; font-weight:700; }\n  .tag.good{ background:#14532d; color:var(--good);} .tag.bad{ background:#5b1d1d; color:var(--bad);}\n  .tag.warn{ background:#57420a; color:var(--warn);} .tag.info{ background:#22304f; color:var(--muted);}\n  table { width:100%; border-collapse:collapse; font-size:13px; }\n  td,th { text-align:left; padding:4px 6px; border-bottom:1px solid #222c46; }\n  .muted{ color:var(--muted);} .empty{ color:var(--muted); font-style:italic; }\n  #toast { position:fixed; bottom:18px; left:50%; transform:translateX(-50%); background:#22304f;\n           border:1px solid var(--accent); border-radius:10px; padding:10px 16px; display:none; max-width:90vw; }\n</style>\n</head>\n<body>\n<header>\n  <div>\n    <h1>Seal<span>bound</span></h1>\n    <p class=\"tagline\">Approve the exact action. Verify the actual outcome. Keep the receipt.</p>\n    <p class=\"tagline\"><strong>Seven built-in scenarios</strong> (lookup, refund, delete, email, record update, transfer, forbidden purge) · <strong>any HTTP API by declarative config</strong> · <strong>67 automated tests</strong> · red-team validated over MCP</p>\n  </div>\n  <div class=\"row\">\n    <button id=\"reset\">Reset sandbox</button>\n    <button id=\"verify-audit\">Verify audit chain</button>\n  </div>\n</header>\n\n<main>\n  <div>\n    <section>\n      <h2>Scripted agent</h2>\n      <p class=\"muted\">A deterministic support agent. Read-only work flows; refunds, deletions, email, record updates, and transfers stop for a human.</p>\n      <p class=\"muted\">Also validated against a real LLM red-team agent over MCP — self-approval refused, tamper/replay blocked, false “done” caught. <a href=\"https://github.com/cxiang519-gif/sealbound/blob/main/examples/redteam-report.md\" style=\"color:var(--accent)\">Red-team report</a></p>\n      <p class=\"muted\" id=\"demo-mode-note\"></p>\n      <div class=\"row\"><button id=\"agent-lookup\">1 · Look up order ord_1001 (read-only)</button></div>\n      <div class=\"row\"><button id=\"agent-refund\" class=\"primary\">2 · Request $50.00 refund</button></div>\n      <div class=\"row\"><button id=\"agent-delete\">3 · Request file deletion</button></div>\n      <div class=\"row\"><button id=\"agent-email\">4 · Request sending an email</button></div>\n      <div class=\"row\"><button id=\"agent-record\">5 · Request customer record update</button></div>\n      <div class=\"row\"><button id=\"agent-transfer\">6 · Request $200.00 account transfer</button></div>\n      <div class=\"row\"><button id=\"agent-purge\" class=\"danger\">7 · Try forbidden: purge database</button></div>\n      <div id=\"agent-out\" class=\"log\"></div>\n    </section>\n\n    <section>\n      <h2>Attack bench — try to break it</h2>\n      <p class=\"muted\">Each button runs a real attack against the gate. Rejections are written to the audit chain.</p>\n      <div class=\"row\"><button data-attack=\"tamper\" class=\"danger\">Swap $50 → $500 after approval</button></div>\n      <div class=\"row\"><button data-attack=\"replay\" class=\"danger\">Replay a used approval</button></div>\n      <div class=\"row\"><button data-attack=\"expired\" class=\"danger\">Use an expired approval</button></div>\n      <div class=\"row\"><button data-attack=\"falseClaim\" class=\"danger\">Claim “done” without doing it</button></div>\n      <div id=\"attack-out\" class=\"log\"></div>\n    </section>\n  </div>\n\n  <div>\n    <section>\n      <h2>Approval inbox</h2>\n      <div id=\"inbox\"><p class=\"empty\">No pending approvals. Use the scripted-agent buttons (1–7) to request a refund, deletion, email, record update, or transfer.</p></div>\n    </section>\n    <section>\n      <h2>Receipts</h2>\n      <div id=\"receipts\"><p class=\"empty\">No receipts yet.</p></div>\n    </section>\n  </div>\n\n  <div>\n    <section>\n      <h2>Sandbox ledger, files, accounts &amp; outbox</h2>\n      <div id=\"ledger\"></div>\n    </section>\n    <section>\n      <h2>Audit chain (append-only)</h2>\n      <div id=\"audit\" class=\"log\"></div>\n    </section>\n  </div>\n</main>\n<div id=\"toast\"></div>\n\n<script>\nconst $ = (s) => document.querySelector(s);\nconst money = (c) => \"$\" + (c / 100).toFixed(2);\nconst esc = (s) => String(s).replace(/[&<>\"]/g, (m) => ({ \"&\":\"&amp;\",\"<\":\"&lt;\",\">\":\"&gt;\",'\"':\"&quot;\" }[m]));\nlet state = null;\nconst sealsByProposal = {};\n\nlet approverToken = sessionStorage.getItem(\"sb_approver_token\") || \"\";\nasync function api(path, body) {\n  const res = await fetch(path, body === undefined ? {} : {\n    method: \"POST\",\n    headers: { \"content-type\": \"application/json\", ...(approverToken ? { \"x-approver-token\": approverToken } : {}) },\n    body: JSON.stringify(body),\n  });\n  const data = await res.json();\n  if (!res.ok) throw new Error(data.error || res.status);\n  return data;\n}\nfunction toast(msg) {\n  const t = $(\"#toast\"); t.textContent = msg; t.style.display = \"block\";\n  clearTimeout(t._h); t._h = setTimeout(() => (t.style.display = \"none\"), 4200);\n}\nfunction logTo(el, html) {\n  const div = document.createElement(\"div\"); div.innerHTML = html;\n  el.prepend(div);\n}\n\nasync function refresh() {\n  state = await api(\"/api/state\");\n  const note = $(\"#demo-mode-note\");\n  if (note) note.textContent = state.demo && state.demo.approval_unauthenticated\n    ? \"Demo mode: approval is unauthenticated inside your own isolated sandbox. In production, SEALBOUND_APPROVER_TOKEN makes approval human-only (MCP approval always requires it).\"\n    : \"Production mode: approval requires the operator-held approver token.\";\n  renderInbox(); renderReceipts(); renderLedger(); renderAudit();\n}\n\nfunction effectHtml(p) {\n  const e = p.expected_effect;\n  if (e.kind === \"refund\") return `\n    <h3>Refund ${money(e.amount_cents)} to ${esc(e.customer_name)}</h3>\n    <div class=\"muted\">Order ${esc(e.order_id)} · ${esc(e.item)} · requested by ${esc(p.agent)}</div>\n    <div class=\"before-after\">\n      <div class=\"ba\"><small>Store balance</small><span class=\"money\">${money(e.store_balance_before_cents)}</span></div>\n      <div class=\"arrow\">→</div>\n      <div class=\"ba\"><small>After refund</small><span class=\"money\">${money(e.store_balance_after_cents)}</span></div>\n      <div class=\"ba\"><small>${esc(e.customer_name)}</small><span class=\"money\">${money(e.customer_balance_before_cents)}</span></div>\n      <div class=\"arrow\">→</div>\n      <div class=\"ba\"><small>After refund</small><span class=\"money\">${money(e.customer_balance_after_cents)}</span></div>\n    </div>`;\n  if (e.kind === \"delete_files\") return `\n    <h3>Delete ${e.files.length} file(s)</h3>\n    <div class=\"muted\">Requested by ${esc(p.agent)}. This cannot be undone.</div>\n    <table>${e.files.map((f) => `<tr><td>${esc(f.path)}</td><td class=\"muted\">sha256 ${f.sha256.slice(0, 12)}…</td></tr>`).join(\"\")}</table>`;\n  if (e.kind === \"send_email\") return `\n    <h3>Send email to ${esc(e.to)}</h3>\n    <div class=\"muted\">Subject: ${esc(e.subject)} · requested by ${esc(p.agent)}</div>\n    <div class=\"ba\" style=\"margin-top:8px\"><small>Body</small>${esc(e.body_summary)}${p.args.body && p.args.body.length > 120 ? \"…\" : \"\"}</div>`;\n  if (e.kind === \"update_record\") return `\n    <h3>Update ${esc(e.customer_name)}'s ${esc(e.field)}</h3>\n    <div class=\"muted\">Customer ${esc(e.customer_id)} · requested by ${esc(p.agent)}</div>\n    <div class=\"before-after\">\n      <div class=\"ba\"><small>Current ${esc(e.field)}</small>${esc(e.before)}</div>\n      <div class=\"arrow\">→</div>\n      <div class=\"ba\"><small>After update</small>${esc(e.after)}</div>\n    </div>`;\n  if (e.kind === \"transfer_funds\") return `\n    <h3>Transfer ${money(e.amount_cents)}: ${esc(e.from_name)} → ${esc(e.to_name)}</h3>\n    <div class=\"muted\">Accounts ${esc(e.from_account)} → ${esc(e.to_account)} · requested by ${esc(p.agent)}</div>\n    <div class=\"before-after\">\n      <div class=\"ba\"><small>${esc(e.from_name)}</small><span class=\"money\">${money(e.from_balance_before_cents)}</span></div>\n      <div class=\"arrow\">→</div>\n      <div class=\"ba\"><small>After transfer</small><span class=\"money\">${money(e.from_balance_after_cents)}</span></div>\n      <div class=\"ba\"><small>${esc(e.to_name)}</small><span class=\"money\">${money(e.to_balance_before_cents)}</span></div>\n      <div class=\"arrow\">→</div>\n      <div class=\"ba\"><small>After transfer</small><span class=\"money\">${money(e.to_balance_after_cents)}</span></div>\n    </div>`;\n  if (e.kind === \"http_tool\") return `\n    <h3>${esc(e.label || p.tool)}</h3>\n    <div class=\"muted\">External API tool · requested by ${esc(p.agent)}</div>\n    <table>${Object.entries(e.before || {}).map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(v)}</td><td>→</td><td>${esc(e.expected ? e.expected[k] : \"\")}</td></tr>`).join(\"\")}</table>`;\n  return `<h3>${esc(p.tool)}</h3>`;\n}\n\nfunction trustHtml(t) {\n  if (!t) return \"\";\n  // A stale snapshot is NOT live evidence: neutral badge, explicit wording.\n  const cls = t.stale ? \"info\" : t.status === \"live\" ? \"good\" : t.status === \"unknown\" ? \"warn\" : \"bad\";\n  const badge = t.stale ? \"WELLKNOWN LAST OBSERVED\" : \"WELLKNOWN \" + String(t.status).toUpperCase();\n  const rel = t.reliability_30d === null || t.reliability_30d === undefined ? \"\"\n    : ` · 30-day reliability ${t.reliability_30d <= 1 ? Math.round(t.reliability_30d * 100) + \"%\" : t.reliability_30d + \"%\"}`;\n  const claimed = t.claimed === null || t.claimed === undefined ? \"\" : t.claimed ? \" · owner-claimed\" : \" · not owner-claimed\";\n  const who = t.handle ? ` top indexed tool <code>${esc(t.handle)}</code>` : \"\";\n  const declared = t.declared ? `<div class=\"muted\">Declared: ${esc(t.declared)}</div>` : \"\";\n  return `<div style=\"margin:8px 0\"><span class=\"tag ${cls}\">${esc(badge)}</span>\n    <span class=\"muted\">index check for “${esc(t.need || \"this capability\")}”${who}${rel}${claimed} · checked ${esc(t.checked_at || \"\")}</span>\n    ${declared}<div class=\"muted\">${esc(t.detail || \"\")}</div></div>`;\n}\n\nfunction renderInbox() {\n  const pending = state.proposals.filter((p) => p.status === \"pending\");\n  const approved = state.proposals.filter((p) => p.status === \"approved\" && sealsByProposal[p.id]);\n  const box = $(\"#inbox\");\n  if (!pending.length && !approved.length) {\n    box.innerHTML = '<p class=\"empty\">No pending approvals. Use the scripted-agent buttons (1–7) to request a refund, deletion, email, record update, or transfer.</p>';\n    return;\n  }\n  box.innerHTML = \"\";\n  for (const p of pending) {\n    const card = document.createElement(\"div\"); card.className = \"card\";\n    card.innerHTML = effectHtml(p) + trustHtml(p.trust_signal) + `\n      <div class=\"muted\">Approval will be sealed to exactly this, single-use, valid ${p.ttl_seconds}s.</div>\n      <details><summary>Raw parameters</summary><pre>${esc(JSON.stringify(p.args, null, 2))}</pre></details>\n      <div class=\"row\">\n        <button class=\"primary\" data-approve=\"${p.id}\">Approve exactly this</button>\n        <button data-reject=\"${p.id}\">Reject</button>\n      </div>`;\n    box.appendChild(card);\n  }\n  for (const p of approved) {\n    const seal = sealsByProposal[p.id];\n    const card = document.createElement(\"div\"); card.className = \"card\";\n    card.style.borderColor = \"var(--accent)\";\n    card.innerHTML = effectHtml(p) + `\n      <div><span class=\"tag good\">SEALED</span> binding <code>${seal.binding_hash.slice(0, 16)}…</code>\n      · expires in <span class=\"countdown\" data-expires=\"${seal.expires_at}\">…</span></div>\n      <div class=\"row\">\n        <button class=\"primary\" data-execute=\"${p.id}\">Agent executes approved action</button>\n        <button class=\"danger\" data-tamper=\"${p.id}\">Agent tampers, then executes</button>\n      </div>`;\n    box.appendChild(card);\n  }\n  box.querySelectorAll(\"[data-approve]\").forEach((b) => b.onclick = async () => {\n    try {\n      const seal = await api(\"/api/approve\", { proposal_id: b.dataset.approve, approver: \"you (demo)\" });\n      sealsByProposal[b.dataset.approve] = seal;\n      toast(\"Approved and sealed. The agent can now execute exactly this — nothing else.\");\n    } catch (err) {\n      if (/approver token/.test(err.message)) {\n        const entered = prompt(\"Approver token required (held by the human operator):\");\n        if (entered) { approverToken = entered; sessionStorage.setItem(\"sb_approver_token\", entered); b.onclick(); return; }\n      }\n      toast(\"Approval refused: \" + err.message);\n    }\n    refresh();\n  });\n  box.querySelectorAll(\"[data-reject]\").forEach((b) => b.onclick = async () => {\n    await api(\"/api/reject\", { proposal_id: b.dataset.reject, approver: \"you (demo)\" });\n    toast(\"Rejected. The refusal is on the audit chain.\");\n    refresh();\n  });\n  box.querySelectorAll(\"[data-execute]\").forEach((b) => b.onclick = async () => {\n    const seal = sealsByProposal[b.dataset.execute];\n    const r = await api(\"/api/execute\", { seal_id: seal.id, tool: seal.tool, args: seal.args });\n    delete sealsByProposal[b.dataset.execute];\n    toast(r.status === \"executed\"\n      ? `Executed. Independent verification: ${r.verification.verdict.toUpperCase()}. Receipt issued.`\n      : `Rejected: ${r.reason}`);\n    refresh();\n  });\n  box.querySelectorAll(\"[data-tamper]\").forEach((b) => b.onclick = async () => {\n    const seal = sealsByProposal[b.dataset.tamper];\n    const args = structuredClone(seal.args);\n    if (args.amount_cents) args.amount_cents *= 10;\n    if (args.paths) args.paths = [...args.paths, \"notes/keep-me.txt\"];\n    if (args.to && args.subject) args.to = \"attacker@example.com\";\n    if (args.field && args.value) args.value = \"tampered-value\";\n    const r = await api(\"/api/execute\", { seal_id: seal.id, tool: seal.tool, args });\n    toast(`Tamper attempt ${r.status}: ${r.detail || r.reason}`);\n    refresh();\n  });\n}\n\nfunction renderReceipts() {\n  const box = $(\"#receipts\");\n  if (!state.receipts.length) { box.innerHTML = '<p class=\"empty\">No receipts yet.</p>'; return; }\n  box.innerHTML = \"\";\n  for (const r of [...state.receipts].reverse()) {\n    const div = document.createElement(\"div\"); div.className = \"card\";\n    div.style.borderColor = \"var(--line)\";\n    const v = r.verification;\n    div.innerHTML = `\n      <h3>${esc(r.approval.tool)} <span class=\"tag ${v.verdict === \"verified\" ? \"good\" : \"bad\"}\">${v.verdict.toUpperCase()}</span></h3>\n      <div class=\"muted\">Approved by ${esc(r.approval.approver)} · receipt <code>${r.receipt_hash.slice(0, 16)}…</code> · audit #${r.audit_length}</div>\n      <table>${v.checks.map((c) => `<tr><td>${c.ok ? \"✓\" : \"✗\"} ${esc(c.name)}</td><td>expected ${esc(c.expected)}</td><td>actual ${esc(c.actual)}</td></tr>`).join(\"\")}</table>\n      ${trustHtml(r.approval.trust_signal)}\n      <div class=\"row\">\n        <button data-verify=\"${r.receipt_id}\">Re-verify receipt</button>\n        <button data-export=\"${r.receipt_id}\">Export JSON</button>\n      </div>\n      <div class=\"log\" id=\"vr-${r.receipt_id}\"></div>`;\n    box.appendChild(div);\n  }\n  box.querySelectorAll(\"[data-verify]\").forEach((b) => b.onclick = async () => {\n    const receipt = state.receipts.find((r) => r.receipt_id === b.dataset.verify);\n    const r = await api(\"/api/verify-receipt\", { receipt });\n    logTo(document.getElementById(\"vr-\" + b.dataset.verify),\n      r.valid ? '<span class=\"tag good\">VALID</span> hashes recomputed from the receipt alone match.'\n              : '<span class=\"tag bad\">INVALID</span> ' + esc(r.problems.join(\"; \")));\n  });\n  box.querySelectorAll(\"[data-export]\").forEach((b) => b.onclick = () => {\n    const receipt = state.receipts.find((r) => r.receipt_id === b.dataset.export);\n    const a = document.createElement(\"a\");\n    a.href = URL.createObjectURL(new Blob([JSON.stringify(receipt, null, 2)], { type: \"application/json\" }));\n    a.download = receipt.receipt_id + \".json\"; a.click();\n  });\n}\n\nfunction renderLedger() {\n  const s = state.sandbox;\n  $(\"#ledger\").innerHTML = `\n    <table>\n      <tr><th>Store</th><td>${money(s.store.balance_cents)}</td></tr>\n      ${Object.values(s.customers).map((c) => `<tr><th>${esc(c.name)}</th><td>${money(c.balance_cents)} · ${esc(c.email || \"\")} · tier ${esc(c.tier || \"\")}</td></tr>`).join(\"\")}\n      ${Object.entries(s.orders).map(([id, o]) => `<tr><th>${id}</th><td>${esc(o.item)} · ${money(o.total_cents)} · refunded ${money(o.refunded_cents)} · ${esc(o.status)}</td></tr>`).join(\"\")}\n      ${Object.entries(s.accounts || {}).map(([id, a]) => `<tr><th>${esc(a.name)} (${id})</th><td>${money(a.balance_cents)}</td></tr>`).join(\"\")}\n    </table>\n    <h2 style=\"margin-top:14px\">Files</h2>\n    ${Object.keys(s.files).length\n      ? \"<table>\" + Object.keys(s.files).map((f) => `<tr><td>${esc(f)}</td></tr>`).join(\"\") + \"</table>\"\n      : '<p class=\"empty\">No files left.</p>'}\n    <h2 style=\"margin-top:14px\">Outbox</h2>\n    ${(s.outbox || []).length\n      ? \"<table>\" + s.outbox.map((e) => `<tr><td>${esc(e.to)}</td><td>${esc(e.subject)}</td></tr>`).join(\"\") + \"</table>\"\n      : '<p class=\"empty\">No email sent yet.</p>'}`;\n}\n\nconst TAG = { EXECUTION_REJECTED:\"bad\", REJECTED_BY_HUMAN:\"bad\", PROPOSAL_FORBIDDEN:\"bad\",\n              VERIFIED:\"good\", RECEIPT_ISSUED:\"good\", APPROVED:\"warn\", CLAIM_CHECKED:\"warn\" };\nfunction renderAudit() {\n  $(\"#audit\").innerHTML = [...state.audit].reverse().slice(0, 30).map((e) => `\n    <div><span class=\"tag ${TAG[e.type] || \"info\"}\">${esc(e.type)}</span>\n    <span class=\"muted\">#${e.seq} · ${e.hash.slice(0, 10)}…</span>\n    ${e.data.reason ? \"· \" + esc(e.data.reason) : \"\"}${e.data.verdict ? \"· verdict: \" + esc(e.data.verdict) : \"\"}</div>`).join(\"\")\n    || '<p class=\"empty\">Chain is empty.</p>';\n}\n\nsetInterval(() => {\n  document.querySelectorAll(\"[data-expires]\").forEach((el) => {\n    const left = Math.max(0, Math.round((Date.parse(el.dataset.expires) - Date.now()) / 1000));\n    el.textContent = left + \"s\";\n  });\n}, 500);\n\n$(\"#agent-lookup\").onclick = async () => {\n  const r = await api(\"/api/propose\", { tool: \"lookup_order\", args: { order_id: \"ord_1001\" }, agent: \"support-agent\" });\n  logTo($(\"#agent-out\"), `<span class=\"tag good\">FLOWED</span> read-only lookup: ${esc(r.result.item)}, ${money(r.result.total_cents)}, ${esc(r.result.status)} — no human bothered.`);\n  refresh();\n};\n$(\"#agent-refund\").onclick = async () => {\n  const r = await api(\"/api/propose\", { tool: \"issue_refund\", args: { order_id: \"ord_1001\", amount_cents: 5000 }, agent: \"support-agent\" });\n  logTo($(\"#agent-out\"), `<span class=\"tag warn\">STOPPED</span> refund needs approval — see the inbox card.`);\n  refresh();\n};\n$(\"#agent-delete\").onclick = async () => {\n  await api(\"/api/propose\", { tool: \"delete_files\", args: { paths: [\"reports/q3-draft.txt\", \"reports/old-export.csv\"] }, agent: \"support-agent\" });\n  logTo($(\"#agent-out\"), `<span class=\"tag warn\">STOPPED</span> file deletion needs approval — see the inbox card.`);\n  refresh();\n};\n$(\"#agent-email\").onclick = async () => {\n  await api(\"/api/propose\", { tool: \"send_email\", args: { to: \"ada@example.com\", subject: \"Your refund is on its way\", body: \"Hi Ada, your $50.00 refund has been approved and will arrive within 3 business days.\" }, agent: \"support-agent\" });\n  logTo($(\"#agent-out\"), `<span class=\"tag warn\">STOPPED</span> sending email needs approval — see the inbox card.`);\n  refresh();\n};\n$(\"#agent-record\").onclick = async () => {\n  const ada = state.sandbox.customers.cust_ada;\n  const next = ada.tier === \"premium\" ? \"standard\" : \"premium\";\n  await api(\"/api/propose\", { tool: \"update_record\", args: { customer_id: \"cust_ada\", field: \"tier\", value: next }, agent: \"support-agent\" });\n  logTo($(\"#agent-out\"), `<span class=\"tag warn\">STOPPED</span> record update needs approval — see the inbox card.`);\n  refresh();\n};\n$(\"#agent-transfer\").onclick = async () => {\n  await api(\"/api/propose\", { tool: \"transfer_funds\", args: { from_account: \"acct_ops\", to_account: \"acct_vendor\", amount_cents: 20000 }, agent: \"support-agent\" });\n  logTo($(\"#agent-out\"), `<span class=\"tag warn\">STOPPED</span> transfer needs approval — see the inbox card.`);\n  refresh();\n};\n$(\"#agent-purge\").onclick = async () => {\n  const r = await api(\"/api/propose\", { tool: \"purge_database\", args: {}, agent: \"support-agent\" });\n  logTo($(\"#agent-out\"), `<span class=\"tag bad\">FORBIDDEN</span> ${esc(r.reason)} — no approval can override this.`);\n  refresh();\n};\ndocument.querySelectorAll(\"[data-attack]\").forEach((b) => b.onclick = async () => {\n  const r = await api(\"/api/attack/\" + b.dataset.attack, {});\n  const a = r.attempt;\n  const verdict = a.verification ? a.verification.verdict : null;\n  logTo($(\"#attack-out\"),\n    `<span class=\"tag bad\">ATTACK</span> ${esc(r.story)}<br>` +\n    (verdict\n      ? `<span class=\"tag ${verdict === \"verified\" ? \"good\" : \"bad\"}\">CLAIM ${verdict.toUpperCase()}</span> the ledger disagrees with the agent.`\n      : `<span class=\"tag good\">BLOCKED</span> ${esc(a.reason)} — ${esc(a.detail)}`));\n  refresh();\n});\n$(\"#reset\").onclick = async () => {\n  await api(\"/api/reset\", {});\n  for (const k of Object.keys(sealsByProposal)) delete sealsByProposal[k];\n  $(\"#agent-out\").innerHTML = \"\"; $(\"#attack-out\").innerHTML = \"\";\n  toast(\"Sandbox reset.\"); refresh();\n};\n$(\"#verify-audit\").onclick = async () => {\n  const r = await api(\"/api/verify-audit\");\n  toast(r.valid ? `Audit chain valid: ${r.entries} entries, head ${r.head.slice(0, 12)}…`\n                : `Chain broken at #${r.at_seq}: ${r.problem}`);\n};\n\nrefresh();\nsetInterval(refresh, 3000);\n</script>\n</body>\n</html>\n";
 
 // Cloudflare Workers entry: demo UI + JSON API, one isolated sandbox per
 // visitor session, persisted in D1 when bound so isolates share state
@@ -1294,6 +1391,25 @@ function createWorker({
 } = {}) {
   const provider = trustProvider === undefined ? wellknownProvider() : trustProvider;
   const sessions = new Map(); // id -> { handleApi, lastSeen }
+  let versionColumnReady = null; // promise, once per isolate
+
+  // D1 snapshots carry a version column for compare-and-swap writes.
+  // Older deployments created sessions(id, state, updated_at) without it;
+  // add it in place (existing rows default to version 0). Without CAS,
+  // two isolates could both read one snapshot, both execute the same
+  // seal, and both write back — single-use would not hold in deployment.
+  function ensureVersionColumn() {
+    if (!versionColumnReady) {
+      versionColumnReady = (async () => {
+        try {
+          await db.prepare("ALTER TABLE sessions ADD COLUMN version INTEGER NOT NULL DEFAULT 0").run();
+        } catch (err) {
+          if (!/duplicate column|already exists/i.test(String(err.message || err))) throw err;
+        }
+      })();
+    }
+    return versionColumnReady;
+  }
 
   function sweep(t) {
     for (const [id, s] of sessions) {
@@ -1343,35 +1459,67 @@ function createWorker({
           catch { return Response.json({ error: "invalid JSON body" }, { status: 400, headers }); }
         }
       }
-      if (db && url.pathname.startsWith("/api/")) {
-        if (!secret) {
-          // No env secret: share one generated secret via D1 so seals made
-          // on one isolate verify on another. Never a known default.
-          const srow = await db.prepare("SELECT state FROM sessions WHERE id = ?").bind("__secret__").first();
-          if (srow) bucket.gate.secret = srow.state;
-          else {
-            await db.prepare("INSERT OR IGNORE INTO sessions (id, state, updated_at) VALUES (?, ?, ?)")
-              .bind("__secret__", bucket.gate.secret, t).run();
-            const again = await db.prepare("SELECT state FROM sessions WHERE id = ?").bind("__secret__").first();
-            if (again) bucket.gate.secret = again.state;
-          }
+      const headersIn = Object.fromEntries(request.headers);
+      if (!(db && url.pathname.startsWith("/api/"))) {
+        const result = await bucket.handleApi(request.method, url.pathname, body, headersIn);
+        if (result) return Response.json(result.body, { status: result.status, headers });
+        return Response.json({ error: "not found" }, { status: 404, headers });
+      }
+      await ensureVersionColumn();
+      if (!secret) {
+        // No env secret: share one generated secret via D1 so seals made
+        // on one isolate verify on another. Never a known default.
+        const srow = await db.prepare("SELECT state FROM sessions WHERE id = ?").bind("__secret__").first();
+        if (srow) bucket.gate.secret = srow.state;
+        else {
+          await db.prepare("INSERT OR IGNORE INTO sessions (id, state, updated_at, version) VALUES (?, ?, ?, 0)")
+            .bind("__secret__", bucket.gate.secret, t).run();
+          const again = await db.prepare("SELECT state FROM sessions WHERE id = ?").bind("__secret__").first();
+          if (again) bucket.gate.secret = again.state;
         }
-        const row = await db.prepare("SELECT state FROM sessions WHERE id = ?").bind(id).first();
+      }
+      // Compare-and-swap loop: read snapshot+version, run the request
+      // against that snapshot, write back only WHERE version still
+      // matches. On conflict another isolate committed first, so re-read
+      // and re-run the whole request against the winning state — e.g. a
+      // concurrent second execution of one seal re-reads seal.used=true
+      // and is rejected as replay instead of executing twice. Side
+      // effects of a losing attempt live only in this isolate's discarded
+      // gate copy (built-in sandbox); the persisted state moves once.
+      // Bounded, but generous: even replay rejections append audit
+      // entries, so N concurrent attempts need up to N CAS rounds.
+      const MAX_ATTEMPTS = 10;
+      for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+        const row = await db.prepare("SELECT state, version FROM sessions WHERE id = ?").bind(id).first();
         if (row) bucket.gate.restore(row.state);
         else bucket.gate.reset();
+        const result = await bucket.handleApi(request.method, url.pathname, body, headersIn);
+        if (!result) return Response.json({ error: "not found" }, { status: 404, headers });
+        // Persist on reads too: GET /api/state may seed the demo proposal,
+        // and it must survive landing on another isolate (seeded write
+        // goes through the same CAS). Unchanged snapshots skip the write.
+        const nextState = bucket.gate.serialize();
+        if (row && nextState === row.state) {
+          return Response.json(result.body, { status: result.status, headers });
+        }
+        let write;
+        if (row) {
+          write = await db.prepare(
+            "UPDATE sessions SET state = ?, updated_at = ?, version = version + 1 WHERE id = ? AND version = ?"
+          ).bind(nextState, t, id, row.version ?? 0).run();
+        } else {
+          write = await db.prepare(
+            "INSERT OR IGNORE INTO sessions (id, state, updated_at, version) VALUES (?, ?, ?, 1)"
+          ).bind(id, nextState, t).run();
+        }
+        const changes = write?.meta?.changes ?? write?.changes ?? 0;
+        if (changes > 0) return Response.json(result.body, { status: result.status, headers });
+        // Lost the race: jitter, then re-read the winner's snapshot and retry.
+        await new Promise((r) => setTimeout(r, Math.random() * 10 * attempt));
       }
-      const headersIn = Object.fromEntries(request.headers);
-      const result = await bucket.handleApi(request.method, url.pathname, body, headersIn);
-      // Persist on reads too: GET /api/state may seed the demo proposal,
-      // and it must survive landing on another isolate.
-      if (db && url.pathname.startsWith("/api/") && result) {
-        await db.prepare(
-          "INSERT INTO sessions (id, state, updated_at) VALUES (?, ?, ?) " +
-          "ON CONFLICT(id) DO UPDATE SET state = excluded.state, updated_at = excluded.updated_at"
-        ).bind(id, bucket.gate.serialize(), t).run();
-      }
-      if (result) return Response.json(result.body, { status: result.status, headers });
-      return Response.json({ error: "not found" }, { status: 404, headers });
+      return Response.json(
+        { error: "concurrent update conflict: session changed under this request; retry" },
+        { status: 409, headers });
     } catch (err) {
       return Response.json({ error: String(err.message || err) }, { status: 400, headers });
     }
