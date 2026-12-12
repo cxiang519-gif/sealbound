@@ -30,7 +30,7 @@
 > - **Sandcovery run:** the full test suite ran in a Sandcovery EC2
 >   sandbox — 75/75 pass.
 > - **Wellknown listing:** https://wellknown.network/agents/sealbound —
->   listed, live observed, claim pending.
+>   listed, live observed, owner verified.
 
 Sealbound is an approval gate and outcome checker for agent actions — not
 a risk scorer. It does not judge whether an action is wise; it guarantees
