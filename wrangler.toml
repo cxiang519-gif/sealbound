@@ -11,3 +11,10 @@ workers_dev = true
 # (wrangler secret put SEALBOUND_SECRET), never here.
 [vars]
 SEALBOUND_WELLKNOWN = "on"
+
+# Demo sessions persist in D1 so every Worker isolate sees the same
+# per-visitor sandbox (in-memory state alone can split across isolates).
+[[d1_databases]]
+binding = "DB"
+database_name = "sealbound-sessions"
+database_id = "02f8fc50-5668-4f44-adbb-f0814cd48d92"

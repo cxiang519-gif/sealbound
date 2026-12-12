@@ -29,6 +29,9 @@ Sealbound closes that loop:
 
 ## Try it
 
+**Live demo:** https://sealbound.cxiang519.workers.dev/ — each visitor gets
+an isolated sandbox; no sign-up, no API key.
+
 Zero dependencies. Node 24+.
 
 ```bash
