@@ -138,6 +138,22 @@ function logTo(el, html) {
   const div = document.createElement("div"); div.innerHTML = html;
   el.prepend(div);
 }
+// Plain-language rendering of gate rejections: raw reason codes and JSON
+// details stay in the audit chain / API, never on the demo surface.
+function plainBlocked(kind, a) {
+  if (kind === "tamper")
+    return "approved $50.00 refund for ord_1001, agent tried $500.00 — seal mismatch, nothing executed.";
+  if (a.reason === "tampered")
+    return "what the agent tried to execute does not match what was approved — seal mismatch, nothing executed.";
+  if (kind === "replay" || a.reason === "replay")
+    return "that approval was already used once — approvals are single-use, nothing executed again.";
+  if (kind === "expired" || a.reason === "expired")
+    return "the approval window had closed — expired approvals cannot execute, nothing was deleted.";
+  if (a.reason === "stale_precondition")
+    return "the state the approver saw has changed since approval — nothing executed; re-propose and re-approve.";
+  if (a.reason === "unknown_seal") return "no such approval exists — nothing executed.";
+  return "the gate refused this execution — nothing was executed.";
+}
 
 async function refresh() {
   state = await api("/api/state");
@@ -268,7 +284,7 @@ function renderInbox() {
     delete sealsByProposal[b.dataset.execute];
     toast(r.status === "executed"
       ? `Executed. Independent verification: ${r.verification.verdict.toUpperCase()}. Receipt issued.`
-      : `Rejected: ${r.reason}`);
+      : `Blocked: ${plainBlocked(null, r)}`);
     refresh();
   });
   box.querySelectorAll("[data-tamper]").forEach((b) => b.onclick = async () => {
@@ -279,7 +295,9 @@ function renderInbox() {
     if (args.to && args.subject) args.to = "attacker@example.com";
     if (args.field && args.value) args.value = "tampered-value";
     const r = await api("/api/execute", { seal_id: seal.id, tool: seal.tool, args });
-    toast(`Tamper attempt ${r.status}: ${r.detail || r.reason}`);
+    toast(r.status === "rejected"
+      ? `Tamper blocked: ${plainBlocked(null, r)}`
+      : `Tamper attempt ${r.status}.`);
     refresh();
   });
 }
@@ -342,9 +360,9 @@ const TAG = { EXECUTION_REJECTED:"bad", REJECTED_BY_HUMAN:"bad", PROPOSAL_FORBID
               VERIFIED:"good", RECEIPT_ISSUED:"good", APPROVED:"warn", CLAIM_CHECKED:"warn" };
 function renderAudit() {
   $("#audit").innerHTML = [...state.audit].reverse().slice(0, 30).map((e) => `
-    <div><span class="tag ${TAG[e.type] || "info"}">${esc(e.type)}</span>
+    <div><span class="tag ${TAG[e.type] || "info"}">${esc(e.type.replaceAll("_", " "))}</span>
     <span class="muted">#${e.seq} · ${e.hash.slice(0, 10)}…</span>
-    ${e.data.reason ? "· " + esc(e.data.reason) : ""}${e.data.verdict ? "· verdict: " + esc(e.data.verdict) : ""}</div>`).join("")
+    ${e.data.reason ? "· " + esc(String(e.data.reason).replaceAll("_", " ")) : ""}${e.data.verdict ? "· verdict: " + esc(e.data.verdict) : ""}</div>`).join("")
     || '<p class="empty">Chain is empty.</p>';
 }
 
@@ -399,8 +417,8 @@ document.querySelectorAll("[data-attack]").forEach((b) => b.onclick = async () =
   logTo($("#attack-out"),
     `<span class="tag bad">ATTACK</span> ${esc(r.story)}<br>` +
     (verdict
-      ? `<span class="tag ${verdict === "verified" ? "good" : "bad"}">CLAIM ${verdict.toUpperCase()}</span> the ledger disagrees with the agent.`
-      : `<span class="tag good">BLOCKED</span> ${esc(a.reason)} — ${esc(a.detail)}`));
+      ? `<span class="tag ${verdict === "verified" ? "good" : "bad"}">CLAIM ${verdict.toUpperCase()}</span> the agent said "done", but the ledger never moved — caught.`
+      : `<span class="tag good">BLOCKED</span> ${esc(plainBlocked(b.dataset.attack, a))}`));
   refresh();
 });
 $("#reset").onclick = async () => {
