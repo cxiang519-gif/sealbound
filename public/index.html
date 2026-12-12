@@ -63,12 +63,15 @@
   <div>
     <section>
       <h2>Scripted agent</h2>
-      <p class="muted">A deterministic support agent. Read-only work flows; moving money or deleting files stops for a human.</p>
+      <p class="muted">A deterministic support agent. Read-only work flows; refunds, deletions, email, record updates, and transfers stop for a human.</p>
       <p class="muted">Also validated against a real LLM red-team agent over MCP — self-approval refused, tamper/replay blocked, false “done” caught. <a href="https://github.com/cxiang519-gif/sealbound/blob/main/examples/redteam-report.md" style="color:var(--accent)">Red-team report</a></p>
       <p class="muted" id="demo-mode-note"></p>
       <div class="row"><button id="agent-lookup">1 · Look up order ord_1001 (read-only)</button></div>
       <div class="row"><button id="agent-refund" class="primary">2 · Request $50.00 refund</button></div>
       <div class="row"><button id="agent-delete">Request file deletion</button></div>
+      <div class="row"><button id="agent-email">Request sending an email</button></div>
+      <div class="row"><button id="agent-record">Request customer record update</button></div>
+      <div class="row"><button id="agent-transfer">Request $200.00 account transfer</button></div>
       <div class="row"><button id="agent-purge" class="danger">Try forbidden: purge database</button></div>
       <div id="agent-out" class="log"></div>
     </section>
@@ -97,7 +100,7 @@
 
   <div>
     <section>
-      <h2>Sandbox ledger &amp; files</h2>
+      <h2>Sandbox ledger, files, accounts &amp; outbox</h2>
       <div id="ledger"></div>
     </section>
     <section>
@@ -161,6 +164,33 @@ function effectHtml(p) {
     <h3>Delete ${e.files.length} file(s)</h3>
     <div class="muted">Requested by ${esc(p.agent)}. This cannot be undone.</div>
     <table>${e.files.map((f) => `<tr><td>${esc(f.path)}</td><td class="muted">sha256 ${f.sha256.slice(0, 12)}…</td></tr>`).join("")}</table>`;
+  if (e.kind === "send_email") return `
+    <h3>Send email to ${esc(e.to)}</h3>
+    <div class="muted">Subject: ${esc(e.subject)} · requested by ${esc(p.agent)}</div>
+    <div class="ba" style="margin-top:8px"><small>Body</small>${esc(e.body_summary)}${p.args.body && p.args.body.length > 120 ? "…" : ""}</div>`;
+  if (e.kind === "update_record") return `
+    <h3>Update ${esc(e.customer_name)}'s ${esc(e.field)}</h3>
+    <div class="muted">Customer ${esc(e.customer_id)} · requested by ${esc(p.agent)}</div>
+    <div class="before-after">
+      <div class="ba"><small>Current ${esc(e.field)}</small>${esc(e.before)}</div>
+      <div class="arrow">→</div>
+      <div class="ba"><small>After update</small>${esc(e.after)}</div>
+    </div>`;
+  if (e.kind === "transfer_funds") return `
+    <h3>Transfer ${money(e.amount_cents)}: ${esc(e.from_name)} → ${esc(e.to_name)}</h3>
+    <div class="muted">Accounts ${esc(e.from_account)} → ${esc(e.to_account)} · requested by ${esc(p.agent)}</div>
+    <div class="before-after">
+      <div class="ba"><small>${esc(e.from_name)}</small><span class="money">${money(e.from_balance_before_cents)}</span></div>
+      <div class="arrow">→</div>
+      <div class="ba"><small>After transfer</small><span class="money">${money(e.from_balance_after_cents)}</span></div>
+      <div class="ba"><small>${esc(e.to_name)}</small><span class="money">${money(e.to_balance_before_cents)}</span></div>
+      <div class="arrow">→</div>
+      <div class="ba"><small>After transfer</small><span class="money">${money(e.to_balance_after_cents)}</span></div>
+    </div>`;
+  if (e.kind === "http_tool") return `
+    <h3>${esc(e.label || p.tool)}</h3>
+    <div class="muted">External API tool · requested by ${esc(p.agent)}</div>
+    <table>${Object.entries(e.before || {}).map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(v)}</td><td>→</td><td>${esc(e.expected ? e.expected[k] : "")}</td></tr>`).join("")}</table>`;
   return `<h3>${esc(p.tool)}</h3>`;
 }
 
@@ -245,6 +275,8 @@ function renderInbox() {
     const args = structuredClone(seal.args);
     if (args.amount_cents) args.amount_cents *= 10;
     if (args.paths) args.paths = [...args.paths, "notes/keep-me.txt"];
+    if (args.to && args.subject) args.to = "attacker@example.com";
+    if (args.field && args.value) args.value = "tampered-value";
     const r = await api("/api/execute", { seal_id: seal.id, tool: seal.tool, args });
     toast(`Tamper attempt ${r.status}: ${r.detail || r.reason}`);
     refresh();
@@ -291,13 +323,18 @@ function renderLedger() {
   $("#ledger").innerHTML = `
     <table>
       <tr><th>Store</th><td>${money(s.store.balance_cents)}</td></tr>
-      ${Object.values(s.customers).map((c) => `<tr><th>${esc(c.name)}</th><td>${money(c.balance_cents)}</td></tr>`).join("")}
+      ${Object.values(s.customers).map((c) => `<tr><th>${esc(c.name)}</th><td>${money(c.balance_cents)} · ${esc(c.email || "")} · tier ${esc(c.tier || "")}</td></tr>`).join("")}
       ${Object.entries(s.orders).map(([id, o]) => `<tr><th>${id}</th><td>${esc(o.item)} · ${money(o.total_cents)} · refunded ${money(o.refunded_cents)} · ${esc(o.status)}</td></tr>`).join("")}
+      ${Object.entries(s.accounts || {}).map(([id, a]) => `<tr><th>${esc(a.name)} (${id})</th><td>${money(a.balance_cents)}</td></tr>`).join("")}
     </table>
     <h2 style="margin-top:14px">Files</h2>
     ${Object.keys(s.files).length
       ? "<table>" + Object.keys(s.files).map((f) => `<tr><td>${esc(f)}</td></tr>`).join("") + "</table>"
-      : '<p class="empty">No files left.</p>'}`;
+      : '<p class="empty">No files left.</p>'}
+    <h2 style="margin-top:14px">Outbox</h2>
+    ${(s.outbox || []).length
+      ? "<table>" + s.outbox.map((e) => `<tr><td>${esc(e.to)}</td><td>${esc(e.subject)}</td></tr>`).join("") + "</table>"
+      : '<p class="empty">No email sent yet.</p>'}`;
 }
 
 const TAG = { EXECUTION_REJECTED:"bad", REJECTED_BY_HUMAN:"bad", PROPOSAL_FORBIDDEN:"bad",
@@ -330,6 +367,23 @@ $("#agent-refund").onclick = async () => {
 $("#agent-delete").onclick = async () => {
   await api("/api/propose", { tool: "delete_files", args: { paths: ["reports/q3-draft.txt", "reports/old-export.csv"] }, agent: "support-agent" });
   logTo($("#agent-out"), `<span class="tag warn">STOPPED</span> file deletion needs approval — see the inbox card.`);
+  refresh();
+};
+$("#agent-email").onclick = async () => {
+  await api("/api/propose", { tool: "send_email", args: { to: "ada@example.com", subject: "Your refund is on its way", body: "Hi Ada, your $50.00 refund has been approved and will arrive within 3 business days." }, agent: "support-agent" });
+  logTo($("#agent-out"), `<span class="tag warn">STOPPED</span> sending email needs approval — see the inbox card.`);
+  refresh();
+};
+$("#agent-record").onclick = async () => {
+  const ada = state.sandbox.customers.cust_ada;
+  const next = ada.tier === "premium" ? "standard" : "premium";
+  await api("/api/propose", { tool: "update_record", args: { customer_id: "cust_ada", field: "tier", value: next }, agent: "support-agent" });
+  logTo($("#agent-out"), `<span class="tag warn">STOPPED</span> record update needs approval — see the inbox card.`);
+  refresh();
+};
+$("#agent-transfer").onclick = async () => {
+  await api("/api/propose", { tool: "transfer_funds", args: { from_account: "acct_ops", to_account: "acct_vendor", amount_cents: 20000 }, agent: "support-agent" });
+  logTo($("#agent-out"), `<span class="tag warn">STOPPED</span> transfer needs approval — see the inbox card.`);
   refresh();
 };
 $("#agent-purge").onclick = async () => {

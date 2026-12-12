@@ -13,9 +13,9 @@ const gate = new Sealbound({
 const TOOLS = [
   {
     name: "propose_action",
-    description: "Propose an action on a built-in tool (lookup_order, issue_refund, delete_files, purge_database) or any custom tool registered via gate.registerTool() (bring your own API). Read-only actions execute immediately; approval-tier actions wait for human approval; forbidden actions are refused. Returns the proposal incl. the exact expected effect the approver will see.",
+    description: "Propose an action on a built-in tool — lookup_order (read), issue_refund, delete_files, send_email, update_record, transfer_funds (all approval-tier), purge_database (forbidden) — or any tool registered via gate.registerTool() / gate.registerHttpTool() (bring your own API, declarative HTTP config). Read-only actions execute immediately; approval-tier actions wait for human approval; forbidden actions are refused. Returns the proposal incl. the exact expected effect the approver will see.",
     inputSchema: { type: "object", properties: {
-      tool: { type: "string", description: "Built-in tool name or a registered custom tool name" },
+      tool: { type: "string", description: "Built-in tool name (lookup_order|issue_refund|delete_files|send_email|update_record|transfer_funds|purge_database) or a registered custom/HTTP tool name" },
       args: { type: "object" },
       agent: { type: "string" },
     }, required: ["tool", "args"] },
@@ -32,7 +32,7 @@ const TOOLS = [
   },
   {
     name: "claim_completion",
-    description: "Report that an action is done. Sealbound independently checks the ledger/files against the sealed expected effect and returns verified / false / unverifiable.",
+    description: "Report that an action is done. Sealbound independently checks the ledger/files/outbox/records/accounts (or the external API for registered tools) against the sealed expected effect and returns verified / false / unverifiable.",
     inputSchema: { type: "object", properties: { proposal_id: { type: "string" }, claim: { type: "string" } }, required: ["proposal_id", "claim"] },
   },
   {
@@ -42,7 +42,7 @@ const TOOLS = [
   },
   {
     name: "get_state",
-    description: "Current sandbox ledger, files, proposals, receipts, and the hash-chained audit log.",
+    description: "Current state: built-in and registered tools, sandbox ledger/orders/files/accounts/outbox/customer records, proposals, receipts, and the hash-chained audit log.",
     inputSchema: { type: "object", properties: {} },
   },
 ];

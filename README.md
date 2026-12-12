@@ -3,23 +3,33 @@
 **Approve the exact action. Verify the actual outcome. Keep the receipt.**
 
 > **Evidence, up front**
-> - **45 automated tests** (`node --test`): closed loop, tamper/replay/expiry,
->   concurrent-replay, aggregate over-refund guard, amount/path validation,
->   approver-token gating,
->   Wellknown degradation, custom-API tools, D1 session persistence.
+> - **62 automated tests** (`node --test`): closed loop across all built-in
+>   scenarios, tamper/replay/expiry, concurrent-replay, aggregate
+>   over-refund/over-transfer guards, amount/path/record validation,
+>   approver-token gating, Wellknown degradation, custom-API tools,
+>   declarative HTTP proxy tools (incl. preview/verify failure paths),
+>   D1 session persistence.
 > - **Red-team validated by a real LLM agent** over the actual MCP tools,
 >   approver token withheld: self-approval refused twice, tamper and replay
 >   rejected, false "done" caught, honest execution verified —
 >   [report](examples/redteam-report.md) ·
 >   [full transcript](examples/redteam-transcript.jsonl).
-> - **Bring your own API**: register any external API as a gated tool
->   (`registerTool`, see below); the verifier re-reads the external system.
+> - **Bring your own API**: register any external API as a gated tool —
+>   hand-written functions (`registerTool`) or pure-JSON declarative HTTP
+>   config (`registerHttpTool`, see below); the verifier re-reads the
+>   external system either way.
 > - **Live demo:** https://sealbound.cxiang519.workers.dev/ (isolated
 >   sandbox per visitor, attack bench included).
 
-AI agents can now issue refunds, delete files, and call APIs. The usual
-safeguard is a yes/no approval click — bound to nothing. After the click, the
-agent can execute different parameters than the human saw, replay an old
+Sealbound is an approval gate and outcome checker for agent actions — not
+a risk scorer. It does not judge whether an action is wise; it guarantees
+that what executes is exactly what a human approved, and that the world
+afterwards matches what was approved.
+
+AI agents can now issue refunds, delete files, send email, mutate records,
+move money between accounts, and call arbitrary APIs. The usual safeguard
+is a yes/no approval click — bound to nothing. After the click, the agent
+can execute different parameters than the human saw, replay an old
 approval, or simply report "done" when nothing happened.
 
 Sealbound closes that loop:
@@ -64,6 +74,28 @@ swap $50 → $500 after approval, replay a used approval, use an expired one,
 or claim "done" without doing it. Every attack is blocked or caught, and
 every attempt lands on the audit chain.
 
+## Built-in scenarios
+
+Refund is the headline demo, not the product boundary. Every built-in
+tool runs the same sealed-approval → execution-gate → independent
+verification → receipt loop:
+
+| Tool | Risk | Approval card shows | Verifier re-reads |
+|---|---|---|---|
+| `lookup_order` | read (flows) | — | — |
+| `issue_refund` | approval | store/customer balances before → after | ledger balances + order refunded total |
+| `delete_files` | approval | exact paths + content hashes | file absence |
+| `send_email` | approval | recipient, subject, body summary | outbox entry (unique sealed intent id + body hash) |
+| `update_record` | approval | customer field before → after | the customer record itself |
+| `transfer_funds` | approval | both account balances before → after | both account balances |
+| `purge_database` | forbidden | — | refused outright, no approval overrides |
+
+Money tools share the same discipline: positive integer cents, a $1,000
+hard ceiling, propose-time balance checks, and an execution-time re-check
+so parallel approved actions cannot aggregate past a balance. The demo UI
+has one-click proposals for every scenario; `get_state` exposes the full
+sandbox (ledger, orders, files, accounts, outbox, customer records).
+
 ## MCP interface
 
 `node src/mcp.js` is a Model Context Protocol server (stdio) exposing:
@@ -73,7 +105,7 @@ every attempt lands on the audit chain.
 | `propose_action` | Propose an action; reads execute, risky actions wait for approval, forbidden ones are refused |
 | `approve_action` | **Human-only.** Requires the approver token (`SEALBOUND_APPROVER_TOKEN`) held by the operator and never given to the agent; without it the tool always refuses, and the proposing agent can never be its own approver |
 | `execute_approved` | Execute a seal; mismatch / replay / expiry rejected and logged |
-| `claim_completion` | Report "done"; independently checked against ledger/files |
+| `claim_completion` | Report "done"; independently checked against ledger/files/outbox/records/accounts or the external API |
 | `verify_receipt` | Re-verify an exported receipt offline |
 | `get_state` | Ledger, files, proposals, receipts, audit chain |
 
@@ -105,9 +137,49 @@ order's remaining refundable balance.
 
 ## Bring your own API
 
-The four sandbox tools are a demo; the gate itself is generic. Register any
+The sandbox tools are a demo; the gate itself is generic. Register any
 external API as a tool and it gets the same sealed approval, tamper/replay/
-expiry rejection, independent verification, and receipt:
+expiry rejection, independent verification, and receipt. Two ways in:
+
+### Declarative HTTP config (no hand-written functions)
+
+`registerHttpTool` takes pure JSON. URL/body templates reference proposal
+args as `{arg}`; `preview.fields` maps names to JSON paths in the preview
+response; `verify.expect` maps each field to a literal or a small safe
+expression over `before.<field>` and `args.<path>` (arithmetic and
+parentheses, no `eval`). The expected post-state is computed at proposal
+time and sealed; after execution the gate re-reads the API and compares.
+
+```js
+gate.registerHttpTool("issue_payout", {
+  risk: "approval",
+  label: "Issue payout via external payment API",
+  preview: { method: "GET",  url: "https://api.example.com/accounts/{account_id}",
+             fields: { balance_cents: "balance_cents" } },
+  execute: { method: "POST", url: "https://api.example.com/payouts",
+             body: { account_id: "{account_id}", amount_cents: "{amount_cents}", payee: "{payee}" } },
+  verify:  { method: "GET",  url: "https://api.example.com/accounts/{account_id}",
+             expect: { balance_cents: "before.balance_cents - args.amount_cents" } },
+});
+```
+
+```bash
+node examples/http-proxy-tool.js  # mock accounts+customers API, two tools
+                                  # registered by config alone: payout and
+                                  # customer update, tamper rejected,
+                                  # honest execution verified externally
+```
+
+Failure semantics are explicit: preview HTTP/network failure aborts the
+proposal (nothing is sealed); execute failure returns `execution_failed`
+with a receipt; verify mismatch is judged **false**; verify unreachable
+is **unverifiable**, never silently verified. Config is validated at
+registration (risk tier, methods, http(s) URLs, fields, expect
+expressions). Read-risk and forbidden HTTP tools work the same way.
+
+### Hand-written functions
+
+When an API needs custom logic, register functions instead:
 
 ```js
 gate.registerTool("issue_payout", {
@@ -131,11 +203,13 @@ node examples/custom-api-tool.js   # mock payout API: propose -> approve ->
 ```
 
 The verifier reads the **external system's state**, not Sealbound's own
-ledger — that is what makes the verdict independent. Honest limit: you
-still write `preview`/`verify` per tool (the gate cannot guess an API's
-semantics); a transparent proxy mode for existing MCP servers is next, not
-built. Registrations are in-process functions, so they are not persisted
-in D1 session snapshots.
+ledger — that is what makes the verdict independent. Honest limits: the
+declarative config covers request/response JSON APIs whose effect can be
+stated as field expectations — the gate still cannot guess an API's
+semantics, so someone declares preview/verify per tool (config or code);
+a transparent proxy mode for existing MCP servers is next, not built.
+Registrations live in-process, so they are not persisted in D1 session
+snapshots.
 
 ## Wellknown trust signal
 
@@ -239,8 +313,8 @@ forbidden actions were attempted live against the gate.
   outcome afterwards is the missing half, and it is needed before
   autonomy widens, not after the first incident.
 - **Market entry:** the MCP tool ecosystem. Sealbound is a drop-in gate in
-  front of existing MCP tools (`registerTool` today, transparent proxy
-  next), so adoption does not require re-platforming the agent.
+  front of existing MCP tools (`registerTool` / declarative `registerHttpTool`
+  today, transparent MCP proxy next), so adoption does not require re-platforming the agent.
 - No market-size numbers are claimed here; the wedge is a concrete,
   already-observable failure mode (tampered/replayed/false-"done"
   executions) with a demo that lets a buyer attack it themselves.
@@ -259,11 +333,11 @@ forbidden actions were attempted live against the gate.
   the deployment secret prove internal consistency only (tamper-evidence);
   authenticity requires the secret, and `verify_receipt` states which
   check it performed.
-- The verifier checks state it can read: the sandbox ledger/files for the
-  built-in tools, and the external system's own state for registered
-  custom tools (see "Bring your own API" — generic registration is
-  supported; a transparent proxy mode for existing MCP servers is still
-  next, not built). Actions whose effects live in systems the verifier
+- The verifier checks state it can read: the sandbox ledger/files/outbox/records/accounts
+  for the built-in tools, and the external system's own state for
+  registered tools (see "Bring your own API" — function registration and
+  declarative HTTP config are supported; a transparent proxy mode for
+  existing MCP servers is still next, not built). Actions whose effects live in systems the verifier
   cannot read come back **unverifiable**, never silently "verified".
 - This is a hackathon build: per-session sandbox state (D1-persisted in
   the Worker), no accounts. There is no known default signing secret —

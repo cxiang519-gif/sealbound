@@ -21,6 +21,9 @@ export const TOOL_NEEDS = {
   issue_refund: "payments refunds billing",
   delete_files: "file management storage",
   lookup_order: "e-commerce orders",
+  send_email: "email messaging",
+  update_record: "crm customer records",
+  transfer_funds: "payments transfers banking",
 };
 
 const unknown = (need, detail, checkedAt) => ({

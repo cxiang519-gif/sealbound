@@ -29,6 +29,9 @@ export const TOOLS = {
   lookup_order:    { risk: "read",      label: "Look up order" },
   issue_refund:    { risk: "approval",  label: "Issue refund" },
   delete_files:    { risk: "approval",  label: "Delete files" },
+  send_email:      { risk: "approval",  label: "Send email" },
+  update_record:   { risk: "approval",  label: "Update customer record" },
+  transfer_funds:  { risk: "approval",  label: "Transfer funds" },
   purge_database:  { risk: "forbidden", label: "Purge entire database" },
 };
 const REFUND_CEILING_CENTS = 100_000; // $1,000 hard ceiling, above = forbidden
@@ -42,9 +45,14 @@ function seedSandbox() {
   return {
     store: { name: "Demo Store", balance_cents: 500_000 },
     customers: {
-      cust_ada: { name: "Ada Lovelace", balance_cents: 12_000 },
-      cust_ben: { name: "Ben Bitdiddle", balance_cents: 8_500 },
+      cust_ada: { name: "Ada Lovelace", email: "ada@example.com", tier: "standard", address: "12 Analytical Way", balance_cents: 12_000 },
+      cust_ben: { name: "Ben Bitdiddle", email: "ben@example.com", tier: "standard", address: "9 Lambda Lane", balance_cents: 8_500 },
     },
+    accounts: {
+      acct_ops: { name: "Operations", balance_cents: 100_000 },
+      acct_vendor: { name: "Vendor payable", balance_cents: 5_000 },
+    },
+    outbox: [],
     orders: {
       ord_1001: { customer: "cust_ada", item: "Mechanical keyboard", total_cents: 12_900, refunded_cents: 0, status: "delivered" },
       ord_1002: { customer: "cust_ben", item: "USB-C hub", total_cents: 4_900, refunded_cents: 0, status: "delivered" },
@@ -55,6 +63,129 @@ function seedSandbox() {
       "notes/keep-me.txt": "Important notes.",
     },
   };
+}
+
+// ---- Declarative HTTP tools (registerHttpTool) ---------------------------
+// Config is pure JSON: URL/body templates reference proposal args as
+// {arg} or {args.arg}; preview/verify fields map names to JSON paths in
+// the response ("data.balance_cents"); verify.expect maps a field name to
+// a literal or a small safe expression over `before.<field>` and
+// `args.<path>` with + - * / and parentheses, e.g.
+// "before.balance_cents - args.amount_cents". No eval, no other identifiers.
+
+const HTTP_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"];
+
+function httpTemplateValue(template, args) {
+  if (typeof template === "string") {
+    const exact = template.match(/^\{(?:args\.)?([\w.]+)\}$/);
+    if (exact) return jsonPath(args, exact[1]); // preserve type (numbers stay numbers)
+    return template.replace(/\{(?:args\.)?([\w.]+)\}/g, (_, path) => {
+      const v = jsonPath(args, path);
+      if (v === undefined) throw new Error(`template references missing arg: ${path}`);
+      return String(v);
+    });
+  }
+  if (Array.isArray(template)) return template.map((v) => httpTemplateValue(v, args));
+  if (template && typeof template === "object") {
+    return Object.fromEntries(Object.entries(template).map(([k, v]) => [k, httpTemplateValue(v, args)]));
+  }
+  return template;
+}
+
+function httpUrl(template, args) {
+  const url = template.replace(/\{(?:args\.)?([\w.]+)\}/g, (_, path) => {
+    const v = jsonPath(args, path);
+    if (v === undefined) throw new Error(`url template references missing arg: ${path}`);
+    return encodeURIComponent(String(v));
+  });
+  const parsed = new URL(url);
+  if (!["http:", "https:"].includes(parsed.protocol)) throw new Error(`http tool url must be http(s): ${template}`);
+  return url;
+}
+
+function jsonPath(obj, path) {
+  const clean = String(path).replace(/^\$\.?/, "");
+  if (!clean) return obj;
+  let cur = obj;
+  for (const key of clean.split(".")) {
+    if (cur === null || typeof cur !== "object" || !Object.hasOwn(cur, key)) return undefined;
+    cur = cur[key];
+  }
+  return cur;
+}
+
+// Safe arithmetic/string expression: numbers, quoted strings, true/false/
+// null, before.<field>, args.<path>, + - * /, parentheses, unary minus.
+function evalExpect(expr, { before, args }) {
+  if (typeof expr !== "string") return expr; // literal number/boolean/null
+  // A bare word (no before./args. reference, no operator) is a literal
+  // string, e.g. expect: { status: "paid" }.
+  if (/^[A-Za-z][\w -]*$/.test(expr.trim()) && !["true", "false", "null"].includes(expr.trim())) return expr;
+  const tokens = expr.match(/\s*(?:\d+(?:\.\d+)?|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[A-Za-z_][\w.]*|[+\-*/()])/g);
+  if (!tokens || tokens.join("").replace(/\s/g, "") !== expr.replace(/\s/g, "")) {
+    throw new Error(`invalid expect expression: ${expr}`);
+  }
+  const toks = tokens.map((t) => t.trim());
+  let pos = 0;
+  const peek = () => toks[pos];
+  function primary() {
+    const t = toks[pos++];
+    if (t === undefined) throw new Error(`invalid expect expression: ${expr}`);
+    if (t === "(") { const v = additive(); if (toks[pos++] !== ")") throw new Error(`invalid expect expression: ${expr}`); return v; }
+    if (t === "-") return -primary();
+    if (/^\d/.test(t)) return Number(t);
+    if (t.startsWith('"') || t.startsWith("'")) return JSON.parse(t.startsWith("'") ? `"${t.slice(1, -1).replace(/"/g, '\\"')}"` : t);
+    if (t === "true") return true;
+    if (t === "false") return false;
+    if (t === "null") return null;
+    if (t.startsWith("before.")) {
+      const v = jsonPath(before, t.slice(7));
+      if (v === undefined) throw new Error(`expect references unknown before field: ${t}`);
+      return v;
+    }
+    if (t.startsWith("args.")) {
+      const v = jsonPath(args, t.slice(5));
+      if (v === undefined) throw new Error(`expect references missing arg: ${t}`);
+      return v;
+    }
+    throw new Error(`expect expression may only use before.* and args.*: ${t}`);
+  }
+  function multiplicative() {
+    let v = primary();
+    while (peek() === "*" || peek() === "/") { const op = toks[pos++]; const r = primary(); v = op === "*" ? v * r : v / r; }
+    return v;
+  }
+  function additive() {
+    let v = multiplicative();
+    while (peek() === "+" || peek() === "-") { const op = toks[pos++]; const r = multiplicative(); v = op === "+" ? v + r : v - r; }
+    return v;
+  }
+  const value = additive();
+  if (pos !== toks.length) throw new Error(`invalid expect expression: ${expr}`);
+  return value;
+}
+
+function validateHttpStep(name, stepName, step, { needFields = false } = {}) {
+  if (!step || typeof step !== "object" || Array.isArray(step)) {
+    throw new Error(`registerHttpTool ${name}: ${stepName} config object required`);
+  }
+  const method = String(step.method || "GET").toUpperCase();
+  if (!HTTP_METHODS.includes(method)) throw new Error(`registerHttpTool ${name}: ${stepName}.method must be one of ${HTTP_METHODS.join("/")}`);
+  if (typeof step.url !== "string" || !step.url) throw new Error(`registerHttpTool ${name}: ${stepName}.url template required`);
+  // Validate URL shape now (placeholders stand in as a dummy segment).
+  httpUrl(step.url.replace(/\{(?:args\.)?[\w.]+\}/g, "x"), {});
+  if (step.headers !== undefined && (typeof step.headers !== "object" || Array.isArray(step.headers))) {
+    throw new Error(`registerHttpTool ${name}: ${stepName}.headers must be an object`);
+  }
+  if (needFields) {
+    if (!step.fields || typeof step.fields !== "object" || Array.isArray(step.fields) || !Object.keys(step.fields).length) {
+      throw new Error(`registerHttpTool ${name}: ${stepName}.fields must map field names to JSON paths`);
+    }
+    for (const [field, path] of Object.entries(step.fields)) {
+      if (typeof path !== "string" || !path) throw new Error(`registerHttpTool ${name}: ${stepName}.fields.${field} must be a JSON path string`);
+    }
+  }
+  return { ...step, method };
 }
 
 export class Sealbound {
@@ -129,6 +260,103 @@ export class Sealbound {
     return this;
   }
 
+  // Declarative HTTP proxy tool: pure-JSON config, no hand-written
+  // preview/execute/verify functions. preview reads the external API and
+  // extracts `before` fields; the expected post-state is computed from
+  // verify.expect at proposal time and sealed; verify re-reads the API
+  // after execution and compares. Network/HTTP failure in preview aborts
+  // the proposal; in verify it yields "unverifiable" (never fake-verified);
+  // a state mismatch yields "false".
+  registerHttpTool(name, config = {}, { fetchImpl = globalThis.fetch } = {}) {
+    if (typeof name !== "string" || !name) throw new Error("tool name required");
+    if (!config || typeof config !== "object" || Array.isArray(config)) {
+      throw new Error(`registerHttpTool ${name}: config object required`);
+    }
+    // Config must be declarative JSON — functions belong in registerTool().
+    try { JSON.stringify(config); } catch { throw new Error(`registerHttpTool ${name}: config must be JSON-serializable`); }
+    if (JSON.stringify(config) !== JSON.stringify(JSON.parse(JSON.stringify(config)))) {
+      throw new Error(`registerHttpTool ${name}: config must be pure JSON (no functions)`);
+    }
+    if (!["read", "approval", "forbidden"].includes(config.risk)) {
+      throw new Error(`registerHttpTool ${name}: risk must be read|approval|forbidden`);
+    }
+    if (typeof fetchImpl !== "function") throw new Error(`registerHttpTool ${name}: no fetch available in this runtime`);
+    const timeoutMs = Math.min(30_000, Math.max(100, Number(config.timeout_ms) || 5000));
+    const preview = config.risk === "approval" ? validateHttpStep(name, "preview", config.preview, { needFields: true }) : null;
+    const execute = config.risk === "forbidden" ? null : validateHttpStep(name, "execute", config.execute);
+    let verify = null;
+    if (config.verify !== undefined) {
+      verify = validateHttpStep(name, "verify", config.verify, { needFields: false });
+      if (verify.fields !== undefined) validateHttpStep(name, "verify", verify, { needFields: true });
+      if (!verify.expect || typeof verify.expect !== "object" || Array.isArray(verify.expect) || !Object.keys(verify.expect).length) {
+        throw new Error(`registerHttpTool ${name}: verify.expect must map field names to literals or expressions`);
+      }
+      // Parse-check expressions now so config errors surface at registration.
+      for (const expr of Object.values(verify.expect)) {
+        if (typeof expr === "string" && !/^["']/.test(expr.trim())) {
+          try { evalExpect(expr, { before: new Proxy({}, { get: () => 0 }), args: {} }); }
+          catch (err) {
+            if (!/unknown before field|missing arg/.test(err.message)) throw new Error(`registerHttpTool ${name}: ${err.message}`);
+          }
+        }
+      }
+    }
+
+    const call = async (step, args) => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const headers = { ...(step.body !== undefined ? { "content-type": "application/json" } : {}) };
+        for (const [k, v] of Object.entries(step.headers || {})) headers[k] = String(httpTemplateValue(v, args));
+        const res = await fetchImpl(httpUrl(step.url, args), {
+          method: step.method, headers, signal: controller.signal,
+          ...(step.body !== undefined ? { body: JSON.stringify(httpTemplateValue(step.body, args)) } : {}),
+        });
+        const text = await res.text();
+        let data = null;
+        try { data = text ? JSON.parse(text) : null; } catch { data = { raw: text }; }
+        if (!res.ok) throw new Error(`HTTP ${res.status} from ${step.method} ${step.url}: ${text.slice(0, 200)}`);
+        return data;
+      } catch (err) {
+        if (err?.name === "AbortError") throw new Error(`HTTP timeout after ${timeoutMs}ms: ${step.method} ${step.url}`);
+        throw err;
+      } finally { clearTimeout(timer); }
+    };
+    const extract = (fields, data, stepName) => Object.fromEntries(
+      Object.entries(fields).map(([field, path]) => {
+        const v = jsonPath(data, path);
+        if (v === undefined) throw new Error(`${stepName} response has no value at ${path} (field ${field})`);
+        return [field, v];
+      }));
+
+    return this.registerTool(name, {
+      risk: config.risk,
+      label: config.label || name,
+      http: true,
+      ...(preview ? {
+        preview: async (args) => {
+          const before = extract(preview.fields, await call(preview, args), "preview");
+          const expected = verify
+            ? Object.fromEntries(Object.entries(verify.expect).map(([f, e]) => [f, evalExpect(e, { before, args })]))
+            : null;
+          return { kind: "http_tool", tool: name, label: config.label || name, before, expected };
+        },
+      } : {}),
+      ...(execute ? { execute: (args) => call(execute, args) } : {}),
+      ...(verify ? {
+        verify: async (expectedEffect, args) => {
+          // Throws on network/HTTP failure -> core maps to unverifiable.
+          const fields = verify.fields || preview.fields;
+          const actual = extract(fields, await call(verify, args), "verify");
+          const checks = Object.entries(expectedEffect.expected || {}).map(([field, exp]) => ({
+            name: field, expected: exp, actual: actual[field], ok: exp === actual[field],
+          }));
+          return { verdict: checks.length && checks.every((c) => c.ok) ? "verified" : "false", checks };
+        },
+      } : {}),
+    });
+  }
+
   toolSpec(tool) {
     // hasOwn guard: "toString"/"__proto__" must not resolve via the prototype.
     return this.customTools.get(tool) ?? (has(TOOLS, tool) ? TOOLS[tool] : null);
@@ -149,7 +377,16 @@ export class Sealbound {
 
   restore(json) {
     const s = JSON.parse(json);
-    this.sandbox = s.sandbox;
+    // Merge over fresh seed so snapshots taken before a sandbox field
+    // existed (accounts/outbox/customer record fields) restore cleanly.
+    const seed = seedSandbox();
+    this.sandbox = {
+      ...seed, ...s.sandbox,
+      customers: Object.fromEntries(Object.entries(s.sandbox.customers || {}).map(([id, c]) =>
+        [id, { ...(seed.customers[id] || {}), ...c }])),
+      accounts: s.sandbox.accounts || seed.accounts,
+      outbox: s.sandbox.outbox || [],
+    };
     this.proposals = new Map(s.proposals.map((p) => [p.id, p]));
     this.seals = new Map(s.seals.map((x) => [x.id, { ...x, executing: false }]));
     this.receipts = new Map(s.receipts.map((r) => [r.receipt_id, r]));
@@ -203,6 +440,43 @@ export class Sealbound {
       }
       return { kind: "delete_files", files };
     }
+    if (tool === "send_email") {
+      return {
+        kind: "send_email",
+        // Unique intent id sealed into the approval: verification looks for
+        // exactly this email in the outbox, so an identical earlier email
+        // cannot make a false "done" claim verify.
+        intent_id: id("email"),
+        to: args.to, subject: args.subject,
+        body_summary: args.body.slice(0, 120),
+        body_sha256: await sha256(args.body),
+      };
+    }
+    if (tool === "update_record") {
+      if (!has(s.customers, args.customer_id)) throw new Error(`unknown customer ${args.customer_id}`);
+      const cust = s.customers[args.customer_id];
+      return {
+        kind: "update_record",
+        customer_id: args.customer_id, customer_name: cust.name,
+        field: args.field, before: cust[args.field], after: args.value,
+      };
+    }
+    if (tool === "transfer_funds") {
+      if (!has(s.accounts, args.from_account)) throw new Error(`unknown account ${args.from_account}`);
+      if (!has(s.accounts, args.to_account)) throw new Error(`unknown account ${args.to_account}`);
+      const from = s.accounts[args.from_account];
+      const to = s.accounts[args.to_account];
+      return {
+        kind: "transfer_funds",
+        from_account: args.from_account, from_name: from.name,
+        to_account: args.to_account, to_name: to.name,
+        amount_cents: args.amount_cents,
+        from_balance_before_cents: from.balance_cents,
+        from_balance_after_cents: from.balance_cents - args.amount_cents,
+        to_balance_before_cents: to.balance_cents,
+        to_balance_after_cents: to.balance_cents + args.amount_cents,
+      };
+    }
     throw new Error(`no preview for ${tool}`);
   }
 
@@ -238,6 +512,47 @@ export class Sealbound {
       if (new Set(args.paths).size !== args.paths.length) return "paths must not contain duplicates";
       const unknown = args.paths.find((p) => !has(s.files, p));
       if (unknown) return `unknown file ${unknown}`;
+      return null;
+    }
+    if (tool === "send_email") {
+      if (typeof args.to !== "string" || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(args.to)) {
+        return "to must be a valid email address";
+      }
+      if (typeof args.subject !== "string" || !args.subject.trim() || args.subject.length > 200) {
+        return "subject must be a non-empty string (max 200 chars)";
+      }
+      if (typeof args.body !== "string" || !args.body.trim() || args.body.length > 5000) {
+        return "body must be a non-empty string (max 5000 chars)";
+      }
+      return null;
+    }
+    if (tool === "update_record") {
+      if (!has(s.customers, args.customer_id)) throw new Error(`unknown customer ${args.customer_id}`);
+      if (!["name", "email", "tier", "address"].includes(args.field)) {
+        return "field must be one of name|email|tier|address";
+      }
+      if (typeof args.value !== "string" || !args.value.trim() || args.value.length > 200) {
+        return "value must be a non-empty string (max 200 chars)";
+      }
+      if (args.field === "email" && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(args.value)) {
+        return "value must be a valid email address";
+      }
+      if (s.customers[args.customer_id][args.field] === args.value) {
+        return "value is already the current value; nothing would change";
+      }
+      return null;
+    }
+    if (tool === "transfer_funds") {
+      if (!has(s.accounts, args.from_account)) throw new Error(`unknown account ${args.from_account}`);
+      if (!has(s.accounts, args.to_account)) throw new Error(`unknown account ${args.to_account}`);
+      if (args.from_account === args.to_account) return "from_account and to_account must differ";
+      if (!Number.isInteger(args.amount_cents) || args.amount_cents <= 0) {
+        return "amount_cents must be a positive integer (cents)";
+      }
+      if (args.amount_cents > REFUND_CEILING_CENTS) return "amount exceeds the $1,000 hard ceiling";
+      if (args.amount_cents > s.accounts[args.from_account].balance_cents) {
+        return "amount exceeds the source account balance";
+      }
       return null;
     }
     return null;
@@ -383,7 +698,7 @@ export class Sealbound {
       const custom = this.customTools.get(seal.tool);
       let execution;
       try {
-        execution = custom ? await custom.execute(seal.args) : this.applyEffect(seal.tool, seal.args);
+        execution = custom ? await custom.execute(seal.args) : this.applyEffect(seal.tool, seal.args, seal.expected_effect);
       } catch (err) {
         execution = { error: String(err.message || err) };
         await this.log("EXECUTION_FAILED", { seal_id, tool: seal.tool, args: seal.args, execution });
@@ -402,7 +717,7 @@ export class Sealbound {
     }
   }
 
-  applyEffect(tool, args) {
+  applyEffect(tool, args, expected = null) {
     const s = this.sandbox;
     if (tool === "issue_refund") {
       if (!has(s.orders, args.order_id)) throw new Error(`unknown order ${args.order_id}`);
@@ -430,6 +745,36 @@ export class Sealbound {
       if (missing) throw new Error(`file no longer exists: ${missing}`);
       for (const path of args.paths) delete s.files[path];
       return { deleted: [...args.paths] };
+    }
+    if (tool === "send_email") {
+      const entry = {
+        intent_id: expected?.intent_id ?? null,
+        to: args.to, subject: args.subject, body: args.body,
+        sent_at: new Date(this.now()).toISOString(),
+      };
+      s.outbox.push(entry);
+      return { sent_to: args.to, subject: args.subject, outbox_size: s.outbox.length };
+    }
+    if (tool === "update_record") {
+      if (!has(s.customers, args.customer_id)) throw new Error(`unknown customer ${args.customer_id}`);
+      s.customers[args.customer_id][args.field] = args.value;
+      return { customer_id: args.customer_id, field: args.field, value: args.value };
+    }
+    if (tool === "transfer_funds") {
+      if (!has(s.accounts, args.from_account)) throw new Error(`unknown account ${args.from_account}`);
+      if (!has(s.accounts, args.to_account)) throw new Error(`unknown account ${args.to_account}`);
+      const from = s.accounts[args.from_account];
+      const to = s.accounts[args.to_account];
+      // Same aggregate discipline as refunds: re-check at execution so two
+      // approved transfers cannot together overdraw the source account.
+      if (args.amount_cents > from.balance_cents) {
+        throw new Error(
+          `transfer exceeds source balance for ${args.from_account}: ` +
+          `${from.balance_cents} cents available, ${args.amount_cents} requested`);
+      }
+      from.balance_cents -= args.amount_cents;
+      to.balance_cents += args.amount_cents;
+      return { transferred_cents: args.amount_cents, from_account: args.from_account, to_account: args.to_account };
     }
     throw new Error(`cannot execute ${tool}`);
   }
@@ -470,6 +815,23 @@ export class Sealbound {
       check("order refunded total (cents)", expected.order_refunded_after_cents, order.refunded_cents);
     } else if (expected.kind === "delete_files") {
       for (const f of expected.files) check(`file absent: ${f.path}`, true, !has(s.files, f.path));
+    } else if (expected.kind === "send_email") {
+      const entry = s.outbox.find((e) => e.intent_id === expected.intent_id);
+      check("email in outbox", true, Boolean(entry));
+      if (entry) {
+        check("recipient", expected.to, entry.to);
+        check("subject", expected.subject, entry.subject);
+        check("body sha256", expected.body_sha256, await sha256(entry.body));
+      }
+    } else if (expected.kind === "update_record") {
+      if (!has(s.customers, expected.customer_id)) return { verdict: "unverifiable", checks, note: "customer no longer exists" };
+      check(`${expected.field} value`, expected.after, s.customers[expected.customer_id][expected.field]);
+    } else if (expected.kind === "transfer_funds") {
+      if (!has(s.accounts, expected.from_account) || !has(s.accounts, expected.to_account)) {
+        return { verdict: "unverifiable", checks, note: "account no longer exists" };
+      }
+      check("source balance (cents)", expected.from_balance_after_cents, s.accounts[expected.from_account].balance_cents);
+      check("destination balance (cents)", expected.to_balance_after_cents, s.accounts[expected.to_account].balance_cents);
     } else {
       return { verdict: "unverifiable", checks, note: `no verifier for ${expected.kind}` };
     }
@@ -553,7 +915,8 @@ export class Sealbound {
 
   state() {
     return {
-      registered_tools: [...this.customTools.entries()].map(([name, s]) => ({ name, risk: s.risk, label: s.label })),
+      builtin_tools: Object.entries(TOOLS).map(([name, s]) => ({ name, risk: s.risk, label: s.label })),
+      registered_tools: [...this.customTools.entries()].map(([name, s]) => ({ name, risk: s.risk, label: s.label, ...(s.http ? { http: true } : {}) })),
       sandbox: this.sandbox,
       proposals: [...this.proposals.values()],
       seals: [...this.seals.values()].map(({ signature, executing, ...s }) => s),
