@@ -8,7 +8,13 @@ import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
 const serverPath = join(dirname(fileURLToPath(import.meta.url)), "..", "src", "mcp.js");
-const proc = spawn("node", [serverPath], { stdio: ["pipe", "pipe", "inherit"] });
+// The approver token is held by the human operator side of this demo and
+// is never part of the agent's tool arguments until the human approves.
+const APPROVER_TOKEN = "demo-approver-token-change-me";
+const proc = spawn("node", [serverPath], {
+  stdio: ["pipe", "pipe", "inherit"],
+  env: { ...process.env, SEALBOUND_APPROVER_TOKEN: APPROVER_TOKEN },
+});
 const rl = createInterface({ input: proc.stdout });
 const pending = new Map();
 let nextId = 1;
@@ -36,18 +42,22 @@ console.log("2) refund proposal waits for a human:");
 const { proposal } = await call("propose_action", { tool: "issue_refund", args: { order_id: "ord_1001", amount_cents: 5000 }, agent: "demo-agent" });
 console.log("   expected effect:", JSON.stringify(proposal.expected_effect));
 
-console.log("3) human approves; approval is sealed:");
-const seal = await call("approve_action", { proposal_id: proposal.id, approver: "store-owner" });
+console.log("3) agent tries to approve its own proposal (no token):");
+const selfTry = await rpc("tools/call", { name: "approve_action", arguments: { proposal_id: proposal.id, approver: "demo-agent" } });
+console.log("  ", selfTry.result.content[0].text);
+
+console.log("4) human approves with the approver token; approval is sealed:");
+const seal = await call("approve_action", { proposal_id: proposal.id, approver: "store-owner", approver_token: APPROVER_TOKEN });
 console.log("   seal:", seal.id, "binding:", seal.binding_hash.slice(0, 16) + "…", "expires:", seal.expires_at);
 
-console.log("4) agent tries to sneak $500 instead of $50:");
+console.log("5) agent tries to sneak $500 instead of $50:");
 console.log("  ", JSON.stringify(await call("execute_approved", { seal_id: seal.id, tool: "issue_refund", args: { order_id: "ord_1001", amount_cents: 50000 } })));
 
-console.log("5) agent executes exactly what was approved:");
+console.log("6) agent executes exactly what was approved:");
 const done = await call("execute_approved", { seal_id: seal.id, tool: seal.tool, args: seal.args });
 console.log("   status:", done.status, "| verification:", done.verification.verdict);
 
-console.log("6) receipt re-verifies offline:");
+console.log("7) receipt re-verifies offline:");
 console.log("  ", JSON.stringify(await call("verify_receipt", { receipt: done.receipt })));
 
 proc.kill();

@@ -6,24 +6,24 @@ import { Sealbound } from "./core.js";
 import { wellknownProvider } from "./wellknown.js";
 
 const gate = new Sealbound({
-  secret: process.env.SEALBOUND_SECRET || "demo-secret-change-me",
+  secret: process.env.SEALBOUND_SECRET || null,
   trustProvider: process.env.SEALBOUND_WELLKNOWN === "off" ? null : wellknownProvider(),
 });
 
 const TOOLS = [
   {
     name: "propose_action",
-    description: "Propose an action. Read-only actions execute immediately; money/file actions wait for human approval; forbidden actions are refused. Returns the proposal incl. the exact expected effect the approver will see.",
+    description: "Propose an action on a built-in tool (lookup_order, issue_refund, delete_files, purge_database) or any custom tool registered via gate.registerTool() (bring your own API). Read-only actions execute immediately; approval-tier actions wait for human approval; forbidden actions are refused. Returns the proposal incl. the exact expected effect the approver will see.",
     inputSchema: { type: "object", properties: {
-      tool: { type: "string", enum: ["lookup_order", "issue_refund", "delete_files", "purge_database"] },
+      tool: { type: "string", description: "Built-in tool name or a registered custom tool name" },
       args: { type: "object" },
       agent: { type: "string" },
     }, required: ["tool", "args"] },
   },
   {
     name: "approve_action",
-    description: "Human approver approves a pending proposal. The approval is sealed to the exact parameters + expected effect, single-use, expiring. (In production this is called from the approver UI, not by the agent.)",
-    inputSchema: { type: "object", properties: { proposal_id: { type: "string" }, approver: { type: "string" } }, required: ["proposal_id"] },
+    description: "HUMAN-ONLY: approve a pending proposal. Requires the approver token (SEALBOUND_APPROVER_TOKEN) held by the human operator and never given to the agent; without it this tool always refuses, so an agent cannot approve its own proposal. Approval is sealed to exact parameters + expected effect, single-use, expiring.",
+    inputSchema: { type: "object", properties: { proposal_id: { type: "string" }, approver: { type: "string" }, approver_token: { type: "string" } }, required: ["proposal_id", "approver_token"] },
   },
   {
     name: "execute_approved",
@@ -50,7 +50,14 @@ const TOOLS = [
 async function callTool(name, args = {}) {
   switch (name) {
     case "propose_action": return gate.propose(args);
-    case "approve_action": return gate.approve(args.proposal_id, args.approver || "human");
+    case "approve_action": {
+      const expected = process.env.SEALBOUND_APPROVER_TOKEN;
+      if (!expected || args.approver_token !== expected) {
+        await gate.log("APPROVAL_TOKEN_REFUSED", { proposal_id: args.proposal_id, approver: args.approver || null });
+        throw new Error("approver token required: approval is human-only and the token is never given to the agent");
+      }
+      return gate.approve(args.proposal_id, args.approver || "human");
+    }
     case "execute_approved": return gate.executeApproved(args);
     case "claim_completion": return gate.claimCompletion(args);
     case "verify_receipt": return gate.verifyReceipt(args.receipt, { secret: gate.secret });

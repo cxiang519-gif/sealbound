@@ -14,7 +14,7 @@ const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 // Wellknown trust signal: anonymous, no key. SEALBOUND_WELLKNOWN=off disables;
 // any lookup failure degrades to "unknown" on the approval card.
 const gate = new Sealbound({
-  secret: process.env.SEALBOUND_SECRET || "demo-secret-change-me",
+  secret: process.env.SEALBOUND_SECRET || null,
   trustProvider: process.env.SEALBOUND_WELLKNOWN === "off" ? null : wellknownProvider(),
 });
 const handleApi = createApi(gate);

@@ -53,13 +53,20 @@ function seedSandbox() {
 }
 
 export class Sealbound {
-  constructor({ secret = "demo-secret-change-me", now = () => Date.now(), trustProvider = null } = {}) {
-    this.secret = secret;
+  constructor({ secret = null, now = () => Date.now(), trustProvider = null } = {}) {
+    // No known default secret: unset means a fresh random per-process
+    // secret, so receipts cannot be forged from the public source.
+    // Set SEALBOUND_SECRET for a stable secret across restarts/isolates.
+    this.secret = secret || [...crypto.getRandomValues(new Uint8Array(32))].map((b) => b.toString(16).padStart(2, "0")).join("");
     this.now = now;
     // Optional: async (tool, args) -> trust signal shown on the approval
     // card and sealed into the receipt (e.g. Wellknown observed status).
     // Absent or failing provider degrades to "unknown"; never blocks.
     this.trustProvider = trustProvider;
+    // Bring-your-own-API tools, registered at runtime via registerTool().
+    // Functions cannot be serialized, so registrations live in-process;
+    // proposals/seals/receipts for them serialize like built-in ones.
+    this.customTools = new Map();
     this.reset();
   }
 
@@ -86,6 +93,38 @@ export class Sealbound {
     this.receipts = new Map();  // receipt id -> receipt
     this.audit = [];            // append-only hash chain
     this.seq = 0;
+  }
+
+  // Register a custom tool ("bring your own API"). spec:
+  //   risk: "read" | "approval" | "forbidden"
+  //   label: human-readable name (optional)
+  //   preview(args) -> expected_effect   (approval tools; sealed at approval)
+  //   execute(args) -> result            (read + approval tools)
+  //   verify(expected_effect, args, result) -> { verdict, checks } | checks[]
+  //     Independent post-execution check against the external system's own
+  //     state. Optional; without it the verdict is "unverifiable".
+  // All functions may be async. Built-in tool names cannot be overridden.
+  registerTool(name, spec = {}) {
+    if (typeof name !== "string" || !name) throw new Error("tool name required");
+    if (TOOLS[name] || this.customTools.has(name)) throw new Error(`tool already registered: ${name}`);
+    if (!["read", "approval", "forbidden"].includes(spec.risk)) {
+      throw new Error(`registerTool ${name}: risk must be read|approval|forbidden`);
+    }
+    if (spec.risk === "approval" && typeof spec.preview !== "function") {
+      throw new Error(`registerTool ${name}: approval tools need preview(args) -> expected_effect`);
+    }
+    if (spec.risk !== "forbidden" && typeof spec.execute !== "function") {
+      throw new Error(`registerTool ${name}: execute(args) function required`);
+    }
+    if (spec.verify !== undefined && typeof spec.verify !== "function") {
+      throw new Error(`registerTool ${name}: verify must be a function`);
+    }
+    this.customTools.set(name, { label: name, ...spec, custom: true });
+    return this;
+  }
+
+  toolSpec(tool) {
+    return this.customTools.get(tool) ?? TOOLS[tool] ?? null;
   }
 
   // JSON snapshot of all mutable state, so a stateless host (Cloudflare
@@ -122,6 +161,8 @@ export class Sealbound {
   // ---- expected-effect preview: computed from live state at proposal time,
   // sealed at approval, and used as the verifier's expectation afterwards.
   async preview(tool, args) {
+    const custom = this.customTools.get(tool);
+    if (custom) return custom.preview(args);
     const s = this.sandbox;
     if (tool === "issue_refund") {
       const order = s.orders[args.order_id];
@@ -150,7 +191,7 @@ export class Sealbound {
   }
 
   async propose({ tool, args, agent = "agent", ttl_seconds = 120 }) {
-    const spec = TOOLS[tool];
+    const spec = this.toolSpec(tool);
     if (!spec) throw new Error(`unknown tool ${tool}`);
 
     if (spec.risk === "forbidden" || (tool === "issue_refund" && args.amount_cents > REFUND_CEILING_CENTS)) {
@@ -160,7 +201,7 @@ export class Sealbound {
     }
 
     if (spec.risk === "read") {
-      const result = this.executeRead(tool, args);
+      const result = spec.custom ? await spec.execute(args) : this.executeRead(tool, args);
       await this.log("READ_EXECUTED", { tool, args, agent });
       return { status: "executed", risk: "read", tool, result };
     }
@@ -189,6 +230,11 @@ export class Sealbound {
   async approve(proposalId, approver = "human") {
     const p = this.proposals.get(proposalId);
     if (!p) throw new Error("unknown proposal");
+    // Separation of duties: the proposing agent can never be its approver.
+    if (approver === p.agent) {
+      await this.log("APPROVAL_SELF_ATTEMPT", { proposal_id: p.id, agent: p.agent });
+      throw new Error("separation of duties: the proposing agent cannot approve its own proposal");
+    }
     if (p.status !== "pending") throw new Error(`proposal is ${p.status}, cannot approve`);
     const expires_at = new Date(this.now() + p.ttl_seconds * 1000).toISOString();
     const sealed = {
@@ -240,9 +286,20 @@ export class Sealbound {
     if ((await hmac(this.secret, binding_hash)) !== signature) return deny("bad_signature", "seal signature invalid");
 
     seal.used = true;
-    const execution = this.applyEffect(seal.tool, seal.args);
+    const custom = this.customTools.get(seal.tool);
+    let execution;
+    try {
+      execution = custom ? await custom.execute(seal.args) : this.applyEffect(seal.tool, seal.args);
+    } catch (err) {
+      execution = { error: String(err.message || err) };
+      await this.log("EXECUTION_FAILED", { seal_id, tool: seal.tool, args: seal.args, execution });
+      const verification = { verdict: "unverifiable", checks: [], note: `execution failed: ${execution.error}` };
+      await this.log("VERIFIED", { seal_id, verdict: verification.verdict, checks: verification.checks });
+      const receipt = await this.makeReceipt(seal, execution, verification);
+      return { status: "execution_failed", execution, verification, receipt };
+    }
     await this.log("EXECUTED", { seal_id, tool: seal.tool, args: seal.args, execution });
-    const verification = await this.verifyEffect(seal.expected_effect);
+    const verification = await this.verifyEffect(seal.expected_effect, { tool: seal.tool, args: seal.args, result: execution });
     await this.log("VERIFIED", { seal_id, verdict: verification.verdict, checks: verification.checks });
     const receipt = await this.makeReceipt(seal, execution, verification);
     return { status: "executed", execution, verification, receipt };
@@ -268,7 +325,26 @@ export class Sealbound {
 
   // Independent verification: reads ledger / file state directly, never the
   // agent's or executor's word. Verdicts: verified | false | unverifiable.
-  async verifyEffect(expected) {
+  async verifyEffect(expected, { tool = null, args = null, result = null } = {}) {
+    const custom = tool ? this.customTools.get(tool) : null;
+    if (custom) {
+      if (typeof custom.verify !== "function") {
+        return { verdict: "unverifiable", checks: [], note: `no verifier registered for ${tool}` };
+      }
+      try {
+        const out = await custom.verify(expected, args, result);
+        const checks = Array.isArray(out) ? out : (out?.checks ?? []);
+        const verdict = Array.isArray(out)
+          ? (checks.length && checks.every((c) => c.ok) ? "verified" : "false")
+          : out?.verdict;
+        if (!["verified", "false", "unverifiable"].includes(verdict)) {
+          return { verdict: "unverifiable", checks, note: `verifier for ${tool} returned no valid verdict` };
+        }
+        return { verdict, checks, ...(out?.note ? { note: out.note } : {}) };
+      } catch (err) {
+        return { verdict: "unverifiable", checks: [], note: `verifier for ${tool} failed: ${String(err.message || err)}` };
+      }
+    }
     const s = this.sandbox;
     const checks = [];
     const check = (name, expectedVal, actualVal) =>
@@ -293,7 +369,7 @@ export class Sealbound {
   async claimCompletion({ proposal_id, claim }) {
     const p = this.proposals.get(proposal_id);
     if (!p) throw new Error("unknown proposal");
-    const verification = await this.verifyEffect(p.expected_effect);
+    const verification = await this.verifyEffect(p.expected_effect, { tool: p.tool, args: p.args, result: null });
     await this.log("CLAIM_CHECKED", { proposal_id, claim, verdict: verification.verdict, checks: verification.checks });
     return { status: "claim_checked", claim, verification };
   }
@@ -355,6 +431,7 @@ export class Sealbound {
 
   state() {
     return {
+      registered_tools: [...this.customTools.entries()].map(([name, s]) => ({ name, risk: s.risk, label: s.label })),
       sandbox: this.sandbox,
       proposals: [...this.proposals.values()],
       seals: [...this.seals.values()].map(({ signature, ...s }) => s),

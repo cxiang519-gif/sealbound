@@ -1,8 +1,7 @@
 // Cloudflare Workers entry: demo UI + JSON API, one isolated sandbox per
-// visitor session. State is in-memory per session bucket (one-click reset
-// in the UI); buckets expire after idle time and are capped, so memory
-// cannot grow without bound. No accounts, no personal data: the session id
-// is a random cookie value that only selects the sandbox bucket.
+// visitor session, persisted in D1 when bound so isolates share state
+// (in-memory buckets are the fallback). No accounts, no personal data:
+// the session id is a random cookie value that only selects the sandbox.
 //
 // Deploy (see README "Deploy"): wrangler deploy, with the Cloudflare token
 // supplied via environment variable — never committed to this repo.
@@ -36,7 +35,7 @@ function sessionIdFrom(request) {
 // Factory so tests can drive the exact fetch handler in Node with a fake
 // clock / trust provider, without any Cloudflare account or network.
 export function createWorker({
-  secret = "demo-secret-change-me",
+  secret = null,
   trustProvider = undefined, // undefined = Wellknown on; null = off
   now = () => Date.now(),
   sessionTtlMs = DEFAULT_TTL_MS,
@@ -96,6 +95,18 @@ export function createWorker({
         }
       }
       if (db && url.pathname.startsWith("/api/")) {
+        if (!secret) {
+          // No env secret: share one generated secret via D1 so seals made
+          // on one isolate verify on another. Never a known default.
+          const srow = await db.prepare("SELECT state FROM sessions WHERE id = ?").bind("__secret__").first();
+          if (srow) bucket.gate.secret = srow.state;
+          else {
+            await db.prepare("INSERT OR IGNORE INTO sessions (id, state, updated_at) VALUES (?, ?, ?)")
+              .bind("__secret__", bucket.gate.secret, t).run();
+            const again = await db.prepare("SELECT state FROM sessions WHERE id = ?").bind("__secret__").first();
+            if (again) bucket.gate.secret = again.state;
+          }
+        }
         const row = await db.prepare("SELECT state FROM sessions WHERE id = ?").bind(id).first();
         if (row) bucket.gate.restore(row.state);
         else bucket.gate.reset();
@@ -123,7 +134,7 @@ export default {
     // not a concern — env is fixed for the life of the isolate.
     if (!this._handler) {
       this._handler = createWorker({
-        secret: env.SEALBOUND_SECRET || "demo-secret-change-me",
+        secret: env.SEALBOUND_SECRET || null,
         trustProvider: env.SEALBOUND_WELLKNOWN === "off" ? null : undefined,
         db: env.DB || null,
       });

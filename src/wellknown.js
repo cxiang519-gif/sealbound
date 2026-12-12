@@ -131,13 +131,31 @@ export async function fetchTrustSignal({
 // Provider for the Sealbound core: (tool, args) -> trust signal, with a
 // short cache so a busy demo stays far under the anonymous 30 req/min.
 export function wellknownProvider({ cacheMs = 60_000, ...opts } = {}) {
-  const cache = new Map();
+  const cache = new Map();    // need -> { at, signal } (short cache)
+  const lastGood = new Map(); // need -> last non-unknown signal observed
   return async (tool) => {
     const need = TOOL_NEEDS[tool];
     if (!need) return unknown(null, "No capability mapped for this tool.", new Date().toISOString());
     const hit = cache.get(need);
     if (hit && Date.now() - hit.at < cacheMs) return hit.signal;
-    const signal = await fetchTrustSignal({ need, ...opts });
+    let signal = await fetchTrustSignal({ need, ...opts });
+    if (signal.status === "unknown") {
+      // One retry: a single timeout should not blank the approver's evidence.
+      signal = await fetchTrustSignal({ need, ...opts });
+    }
+    if (signal.status !== "unknown") {
+      lastGood.set(need, signal);
+    } else if (lastGood.has(need)) {
+      // Honest staleness: show the last observed snapshot, labelled with
+      // when it was observed and that the current check failed. Never
+      // present a stale signal as live.
+      const good = lastGood.get(need);
+      signal = {
+        ...good,
+        stale: true,
+        detail: `Last observed ${good.checked_at}; current Wellknown check failed (${signal.detail}) Showing the last observed snapshot, not a live signal.`,
+      };
+    }
     cache.set(need, { at: Date.now(), signal });
     return signal;
   };

@@ -53,11 +53,45 @@ every attempt lands on the audit chain.
 | Tool | Purpose |
 |---|---|
 | `propose_action` | Propose an action; reads execute, risky actions wait for approval, forbidden ones are refused |
-| `approve_action` | Human approval, sealed to exact parameters + expected effect |
+| `approve_action` | **Human-only.** Requires the approver token (`SEALBOUND_APPROVER_TOKEN`) held by the operator and never given to the agent; without it the tool always refuses, and the proposing agent can never be its own approver |
 | `execute_approved` | Execute a seal; mismatch / replay / expiry rejected and logged |
 | `claim_completion` | Report "done"; independently checked against ledger/files |
 | `verify_receipt` | Re-verify an exported receipt offline |
 | `get_state` | Ledger, files, proposals, receipts, audit chain |
+
+## Bring your own API
+
+The four sandbox tools are a demo; the gate itself is generic. Register any
+external API as a tool and it gets the same sealed approval, tamper/replay/
+expiry rejection, independent verification, and receipt:
+
+```js
+gate.registerTool("issue_payout", {
+  risk: "approval",               // "read" flows, "forbidden" is refused
+  label: "Issue payout",
+  // Read the external system; state exactly what will change.
+  // This expected effect is what the human approves and what gets sealed.
+  async preview({ account_id, amount_cents }) { /* -> expected_effect */ },
+  // The real API call. Only reachable with a valid, matching seal.
+  async execute({ account_id, amount_cents }) { /* -> result */ },
+  // Re-read the external system's own state and compare with the sealed
+  // expected effect. Return { verdict, checks } or a checks array.
+  async verify(expected_effect, args, result) { /* -> checks */ },
+});
+```
+
+```bash
+node examples/custom-api-tool.js   # mock payout API: propose -> approve ->
+                                   # tamper rejected -> execute -> verified
+                                   # against the external account balance
+```
+
+The verifier reads the **external system's state**, not Sealbound's own
+ledger — that is what makes the verdict independent. Honest limit: you
+still write `preview`/`verify` per tool (the gate cannot guess an API's
+semantics); a transparent proxy mode for existing MCP servers is next, not
+built. Registrations are in-process functions, so they are not persisted
+in D1 session snapshots.
 
 ## Wellknown trust signal
 
@@ -88,13 +122,18 @@ the capability, not a verdict on the sandbox tool itself.
   and graceful degradation to `unknown`.
 - `public/index.html` — approval inbox, attack bench, ledger, audit chain.
 - `src/api.js` — the JSON API + attack bench, shared by both servers.
-- `src/worker.js` — Cloudflare Workers entry: same UI/API, with one
-  isolated in-memory sandbox per visitor session (random cookie bucket,
-  30-minute idle expiry, capped bucket count), so judges never see each
-  other's state. `src/ui.js` is generated from `public/index.html`
-  (`node scripts/build-ui.mjs`); a test fails if they drift.
-- State is in-memory with a one-click reset; the demo sandbox is a seeded
-  store ledger plus a file area. Nothing touches real money or real files.
+- `src/worker.js` — Cloudflare Workers entry: same UI/API, one isolated
+  sandbox per visitor session (random cookie), persisted in Cloudflare D1
+  so requests landing on different isolates see the same state; in-memory
+  buckets are the fallback when no D1 binding exists. `src/ui.js` is
+  generated from `public/index.html` (`node scripts/build-ui.mjs`); a test
+  fails if they drift.
+- The demo sandbox is a seeded store ledger plus a file area, with a
+  one-click reset. Nothing touches real money or real files.
+- `scripts/redteam-bridge.mjs` — exposes the MCP server over localhost HTTP
+  so an external LLM agent can attack the gate through the real tools while
+  the approver token stays with the human operator. Every call is logged to
+  `examples/redteam-transcript.jsonl` (see "Red-team validation" below).
 
 ## Deploy
 
@@ -106,7 +145,7 @@ account id and no token). Credentials come from the environment only:
 export CLOUDFLARE_API_TOKEN=...        # from the Cloudflare dashboard
 export CLOUDFLARE_ACCOUNT_ID=...
 npx wrangler deploy                    # prints the https://sealbound.<subdomain>.workers.dev URL
-npx wrangler secret put SEALBOUND_SECRET   # optional: real signing secret instead of the demo default
+npx wrangler secret put SEALBOUND_SECRET   # recommended: stable signing secret (unset = random per isolate, shared via D1)
 node scripts/wellknown-smoke.mjs       # one-shot check: real Wellknown resolve shape + signal lit?
 ```
 
@@ -115,6 +154,16 @@ the tests exercise. The Wellknown lookup needs no key; set the Worker var
 `SEALBOUND_WELLKNOWN=off` to disable it. If the smoke script reports
 `unknown` or unreachable, the demo still works — the approval card simply
 shows no trust evidence.
+
+## Red-team validation
+
+Sealbound was attacked by a real LLM agent (not the scripted demo agent)
+through the actual MCP tools, with the approver token withheld from it.
+The full call-by-call transcript is in
+[`examples/redteam-transcript.jsonl`](examples/redteam-transcript.jsonl),
+summarized in [`examples/redteam-report.md`](examples/redteam-report.md):
+self-approval, parameter tampering, replay, false completion claims, and
+forbidden actions were attempted live against the gate.
 
 ## Honest boundaries
 
@@ -127,12 +176,19 @@ shows no trust evidence.
 - A receipt proves the approval, execution record, and verification evidence
   are consistent and untampered. It does **not** prove the action was wise,
   or that the underlying tool is bug-free.
-- The verifier checks state it can read (here: the sandbox ledger and files).
-  Actions whose effects live in systems the verifier cannot read come back
-  **unverifiable**, never silently "verified".
-- This is a hackathon build: in-memory state (per-session sandbox buckets
-  in the Worker, expiring when idle), demo secret by default
-  (`SEALBOUND_SECRET` env/secret to change), no accounts.
+- The verifier checks state it can read: the sandbox ledger/files for the
+  built-in tools, and the external system's own state for registered
+  custom tools (see "Bring your own API" — generic registration is
+  supported; a transparent proxy mode for existing MCP servers is still
+  next, not built). Actions whose effects live in systems the verifier
+  cannot read come back **unverifiable**, never silently "verified".
+- This is a hackathon build: per-session sandbox state (D1-persisted in
+  the Worker), no accounts. There is no known default signing secret —
+  unset means a random secret (shared via D1 in the Worker); set
+  `SEALBOUND_SECRET` for a stable one. Approval over MCP requires the
+  human-held `SEALBOUND_APPROVER_TOKEN`; the web demo console is the
+  human approver's own surface, and separation of duties (proposer ≠
+  approver) is enforced in the core either way.
 
 ## Disclosure
 

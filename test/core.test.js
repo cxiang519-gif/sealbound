@@ -107,3 +107,12 @@ test("human rejection closes the proposal", async () => {
   await gate.rejectProposal(proposal.id, "owner");
   await assert.rejects(() => gate.approve(proposal.id, "owner"));
 });
+
+test("separation of duties: proposing agent cannot approve itself", async () => {
+  const gate = fresh();
+  const { proposal } = await refund(gate);
+  await assert.rejects(() => gate.approve(proposal.id, "test-agent"), /separation of duties/);
+  const seal = await gate.approve(proposal.id, "store-owner");
+  assert.ok(seal.id);
+  assert.ok(gate.audit.some((e) => e.type === "APPROVAL_SELF_ATTEMPT"));
+});

@@ -104,3 +104,19 @@ test("trust snapshot the approver saw is sealed into the receipt", async () => {
   forged.approval.trust_signal.reliability_30d = 1;
   assert.equal((await gate.verifyReceipt(forged, { secret: "s" })).valid, false);
 });
+
+test("provider retries once and labels last-good snapshot as stale, never live", async () => {
+  let calls = 0;
+  const fetchImpl = async () => {
+    calls++;
+    if (calls === 1) return { ok: true, json: async () => ({ candidates: [{ handle: "x", observed: { status: "live", reliability_30d: 0.99 } }] }) };
+    throw new Error("down");
+  };
+  const provider = wellknownProvider({ cacheMs: 0, fetchImpl });
+  const first = await provider("issue_refund");
+  assert.equal(first.status, "live");
+  const second = await provider("issue_refund");
+  assert.equal(second.stale, true);
+  assert.match(second.detail, /Last observed/);
+  assert.match(second.detail, /not a live signal/);
+});
