@@ -2,6 +2,20 @@
 
 **Approve the exact action. Verify the actual outcome. Keep the receipt.**
 
+> **Evidence, up front**
+> - **42 automated tests** (`node --test`): closed loop, tamper/replay/expiry,
+>   concurrent-replay, amount/path validation, approver-token gating,
+>   Wellknown degradation, custom-API tools, D1 session persistence.
+> - **Red-team validated by a real LLM agent** over the actual MCP tools,
+>   approver token withheld: self-approval refused twice, tamper and replay
+>   rejected, false "done" caught, honest execution verified —
+>   [report](examples/redteam-report.md) ·
+>   [full transcript](examples/redteam-transcript.jsonl).
+> - **Bring your own API**: register any external API as a gated tool
+>   (`registerTool`, see below); the verifier re-reads the external system.
+> - **Live demo:** https://sealbound.cxiang519.workers.dev/ (isolated
+>   sandbox per visitor, attack bench included).
+
 AI agents can now issue refunds, delete files, and call APIs. The usual
 safeguard is a yes/no approval click — bound to nothing. After the click, the
 agent can execute different parameters than the human saw, replay an old
@@ -24,8 +38,11 @@ Sealbound closes that loop:
    The agent's own report is never the evidence. A completion claim that the
    world disagrees with is judged **false**.
 5. **One receipt.** Approval, execution, and verification are bound into a
-   single receipt that anyone can export and re-verify offline by recomputing
-   the hashes.
+   single receipt that anyone can export and re-check offline: recomputing
+   the hashes catches any tampering with the contents; checking the HMAC
+   signatures against the deployment secret additionally proves Sealbound
+   issued it. Without the secret, verification is tamper-evidence only —
+   it does not prove authenticity, and the API says so in its response.
 
 ## Try it
 
@@ -58,6 +75,32 @@ every attempt lands on the audit chain.
 | `claim_completion` | Report "done"; independently checked against ledger/files |
 | `verify_receipt` | Re-verify an exported receipt offline |
 | `get_state` | Ledger, files, proposals, receipts, audit chain |
+
+Host configuration (Claude Code, Cursor, and other MCP hosts share this
+`mcpServers` shape):
+
+```json
+{
+  "mcpServers": {
+    "sealbound": {
+      "command": "node",
+      "args": ["/absolute/path/to/sealbound/src/mcp.js"],
+      "env": {
+        "SEALBOUND_APPROVER_TOKEN": "operator-held-secret",
+        "SEALBOUND_SECRET": "stable-signing-secret"
+      }
+    }
+  }
+}
+```
+
+The approver token belongs to the human operator's side of the deployment.
+The agent calls `propose_action` / `execute_approved` / `claim_completion`;
+`approve_action` refuses every call that does not carry the token, so an
+agent that can reach the MCP server still cannot approve its own proposal.
+Proposal TTLs are clamped to 10–600 seconds regardless of what the agent
+asks for, and refund amounts must be positive integer cents within the
+order's remaining refundable balance.
 
 ## Bring your own API
 
@@ -106,7 +149,9 @@ receipt shows what evidence the approver decided on.
 Anonymous reads only (no account, no key, 30 req/min; results cached 60s).
 If Wellknown is unreachable, rate-limited, or has no candidate, the signal
 degrades to **unknown** — no evidence, never a guess — and the approval flow
-is unaffected. `SEALBOUND_WELLKNOWN=off` disables the lookup entirely. The
+is unaffected. After one retry, a previously observed snapshot may be shown
+for up to 24 hours, labelled **LAST OBSERVED** (never "live") with its
+observation time; older than that, it is dropped back to unknown. `SEALBOUND_WELLKNOWN=off` disables the lookup entirely. The
 sandbox tools are fictional, so the signal is labelled as an index check for
 the capability, not a verdict on the sandbox tool itself.
 
@@ -146,6 +191,7 @@ export CLOUDFLARE_API_TOKEN=...        # from the Cloudflare dashboard
 export CLOUDFLARE_ACCOUNT_ID=...
 npx wrangler deploy                    # prints the https://sealbound.<subdomain>.workers.dev URL
 npx wrangler secret put SEALBOUND_SECRET   # recommended: stable signing secret (unset = random per isolate, shared via D1)
+npx wrangler secret put SEALBOUND_APPROVER_TOKEN   # production posture: /api/approve + /api/reject require this token
 node scripts/wellknown-smoke.mjs       # one-shot check: real Wellknown resolve shape + signal lit?
 ```
 
@@ -154,6 +200,15 @@ the tests exercise. The Wellknown lookup needs no key; set the Worker var
 `SEALBOUND_WELLKNOWN=off` to disable it. If the smoke script reports
 `unknown` or unreachable, the demo still works — the approval card simply
 shows no trust evidence.
+
+**Demo vs production approval.** With `SEALBOUND_APPROVER_TOKEN` set, the
+HTTP approve/reject endpoints require it (`x-approver-token` header or
+`approver_token` field) and an agent with HTTP access cannot approve its
+own proposal by renaming itself; the demo UI prompts the operator for the
+token. Without it — the public demo — each visitor is the human approver
+of their own cookie-isolated sandbox, approval is unauthenticated, and
+that is stated in the UI, in `GET /api/state`, and in approve responses.
+MCP approval requires the token unconditionally.
 
 ## Red-team validation
 
@@ -165,6 +220,30 @@ summarized in [`examples/redteam-report.md`](examples/redteam-report.md):
 self-approval, parameter tampering, replay, false completion claims, and
 forbidden actions were attempted live against the gate.
 
+## Business
+
+- **Who pays:** teams putting agents in front of money and destructive
+  tools — support/operations platforms whose agents issue refunds and
+  credits, fintech and billing agent teams, and internal-tools teams
+  letting agents delete, deploy, or mutate production data. The buyer is
+  the platform owner who carries the loss when an agent does the wrong
+  thing confidently; the approver is their operator.
+- **How it charges:** per approval (a sealed decision + verification +
+  receipt is the billable unit) or per operator seat for small teams —
+  both map onto value the customer already budgets as review labour and
+  incident cost.
+- **Why now:** agents have crossed from drafting text to executing
+  refunds, file operations, and API calls through MCP. Approval UX shipped
+  first; binding that approval to the exact effect and checking the
+  outcome afterwards is the missing half, and it is needed before
+  autonomy widens, not after the first incident.
+- **Market entry:** the MCP tool ecosystem. Sealbound is a drop-in gate in
+  front of existing MCP tools (`registerTool` today, transparent proxy
+  next), so adoption does not require re-platforming the agent.
+- No market-size numbers are claimed here; the wedge is a concrete,
+  already-observable failure mode (tampered/replayed/false-"done"
+  executions) with a demo that lets a buyer attack it themselves.
+
 ## Honest boundaries
 
 - Approval sealing, single-use approvals, and hash-chained audit logs exist
@@ -175,7 +254,10 @@ forbidden actions were attempted live against the gate.
   attack by hand.
 - A receipt proves the approval, execution record, and verification evidence
   are consistent and untampered. It does **not** prove the action was wise,
-  or that the underlying tool is bug-free.
+  or that the underlying tool is bug-free. Offline receipt checks without
+  the deployment secret prove internal consistency only (tamper-evidence);
+  authenticity requires the secret, and `verify_receipt` states which
+  check it performed.
 - The verifier checks state it can read: the sandbox ledger/files for the
   built-in tools, and the external system's own state for registered
   custom tools (see "Bring your own API" — generic registration is
@@ -185,10 +267,12 @@ forbidden actions were attempted live against the gate.
 - This is a hackathon build: per-session sandbox state (D1-persisted in
   the Worker), no accounts. There is no known default signing secret —
   unset means a random secret (shared via D1 in the Worker); set
-  `SEALBOUND_SECRET` for a stable one. Approval over MCP requires the
-  human-held `SEALBOUND_APPROVER_TOKEN`; the web demo console is the
-  human approver's own surface, and separation of duties (proposer ≠
-  approver) is enforced in the core either way.
+  `SEALBOUND_SECRET` for a stable one. Approval over MCP always requires
+  the human-held `SEALBOUND_APPROVER_TOKEN`; over HTTP it requires the
+  token whenever one is configured (production), and is explicitly
+  unauthenticated in the public demo, where each visitor approves only
+  inside their own isolated sandbox. Separation of duties (proposer ≠
+  approver, approver non-empty) is enforced in the core either way.
 
 ## Disclosure
 

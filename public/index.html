@@ -64,6 +64,8 @@
     <section>
       <h2>Scripted agent</h2>
       <p class="muted">A deterministic support agent. Read-only work flows; moving money or deleting files stops for a human.</p>
+      <p class="muted">Also validated against a real LLM red-team agent over MCP — self-approval refused, tamper/replay blocked, false “done” caught. <a href="https://github.com/cxiang519-gif/sealbound/blob/main/examples/redteam-report.md" style="color:var(--accent)">Red-team report</a></p>
+      <p class="muted" id="demo-mode-note"></p>
       <div class="row"><button id="agent-lookup">1 · Look up order ord_1001 (read-only)</button></div>
       <div class="row"><button id="agent-refund" class="primary">2 · Request $50.00 refund</button></div>
       <div class="row"><button id="agent-delete">Request file deletion</button></div>
@@ -113,9 +115,12 @@ const esc = (s) => String(s).replace(/[&<>"]/g, (m) => ({ "&":"&amp;","<":"&lt;"
 let state = null;
 const sealsByProposal = {};
 
+let approverToken = sessionStorage.getItem("sb_approver_token") || "";
 async function api(path, body) {
   const res = await fetch(path, body === undefined ? {} : {
-    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    method: "POST",
+    headers: { "content-type": "application/json", ...(approverToken ? { "x-approver-token": approverToken } : {}) },
+    body: JSON.stringify(body),
   });
   const data = await res.json();
   if (!res.ok) throw new Error(data.error || res.status);
@@ -132,6 +137,10 @@ function logTo(el, html) {
 
 async function refresh() {
   state = await api("/api/state");
+  const note = $("#demo-mode-note");
+  if (note) note.textContent = state.demo && state.demo.approval_unauthenticated
+    ? "Demo mode: approval is unauthenticated inside your own isolated sandbox. In production, SEALBOUND_APPROVER_TOKEN makes approval human-only (MCP approval always requires it)."
+    : "Production mode: approval requires the operator-held approver token.";
   renderInbox(); renderReceipts(); renderLedger(); renderAudit();
 }
 
@@ -157,13 +166,15 @@ function effectHtml(p) {
 
 function trustHtml(t) {
   if (!t) return "";
-  const cls = t.status === "live" ? "good" : t.status === "unknown" ? "warn" : "bad";
+  // A stale snapshot is NOT live evidence: neutral badge, explicit wording.
+  const cls = t.stale ? "info" : t.status === "live" ? "good" : t.status === "unknown" ? "warn" : "bad";
+  const badge = t.stale ? "WELLKNOWN LAST OBSERVED" : "WELLKNOWN " + String(t.status).toUpperCase();
   const rel = t.reliability_30d === null || t.reliability_30d === undefined ? ""
     : ` · 30-day reliability ${t.reliability_30d <= 1 ? Math.round(t.reliability_30d * 100) + "%" : t.reliability_30d + "%"}`;
   const claimed = t.claimed === null || t.claimed === undefined ? "" : t.claimed ? " · owner-claimed" : " · not owner-claimed";
   const who = t.handle ? ` top indexed tool <code>${esc(t.handle)}</code>` : "";
   const declared = t.declared ? `<div class="muted">Declared: ${esc(t.declared)}</div>` : "";
-  return `<div style="margin:8px 0"><span class="tag ${cls}">WELLKNOWN ${esc(String(t.status).toUpperCase())}</span>
+  return `<div style="margin:8px 0"><span class="tag ${cls}">${esc(badge)}</span>
     <span class="muted">index check for “${esc(t.need || "this capability")}”${who}${rel}${claimed} · checked ${esc(t.checked_at || "")}</span>
     ${declared}<div class="muted">${esc(t.detail || "")}</div></div>`;
 }
@@ -202,9 +213,17 @@ function renderInbox() {
     box.appendChild(card);
   }
   box.querySelectorAll("[data-approve]").forEach((b) => b.onclick = async () => {
-    const seal = await api("/api/approve", { proposal_id: b.dataset.approve, approver: "you (demo)" });
-    sealsByProposal[b.dataset.approve] = seal;
-    toast("Approved and sealed. The agent can now execute exactly this — nothing else.");
+    try {
+      const seal = await api("/api/approve", { proposal_id: b.dataset.approve, approver: "you (demo)" });
+      sealsByProposal[b.dataset.approve] = seal;
+      toast("Approved and sealed. The agent can now execute exactly this — nothing else.");
+    } catch (err) {
+      if (/approver token/.test(err.message)) {
+        const entered = prompt("Approver token required (held by the human operator):");
+        if (entered) { approverToken = entered; sessionStorage.setItem("sb_approver_token", entered); b.onclick(); return; }
+      }
+      toast("Approval refused: " + err.message);
+    }
     refresh();
   });
   box.querySelectorAll("[data-reject]").forEach((b) => b.onclick = async () => {

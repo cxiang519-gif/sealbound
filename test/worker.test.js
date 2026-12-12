@@ -85,7 +85,10 @@ test("worker: attack bench, reject, false claim, reset, forbidden", async () => 
   assert.equal(reset.json.ok, true);
   const state = await api("GET", "/api/state");
   assert.equal(state.json.sandbox.store.balance_cents, 500_000);
-  assert.equal(state.json.proposals.length, 0);
+  // Reset re-seeds one pending demo proposal so the inbox is never empty.
+  assert.equal(state.json.proposals.length, 1);
+  assert.equal(state.json.proposals[0].status, "pending");
+  assert.equal(state.json.proposals[0].agent, "support-agent");
 });
 
 test("worker: sessions are isolated sandboxes", async () => {
@@ -98,7 +101,10 @@ test("worker: sessions are isolated sandboxes", async () => {
 
   const bobState = await bob("GET", "/api/state");
   assert.equal(bobState.json.sandbox.store.balance_cents, 500_000); // untouched
-  assert.equal(bobState.json.proposals.length, 0);
+  // Bob sees only his own seeded demo proposal, none of Alice's activity.
+  assert.equal(bobState.json.proposals.length, 1);
+  assert.equal(bobState.json.proposals[0].agent, "support-agent");
+  assert.equal(bobState.json.receipts.length, 0);
   // Bob cannot spend Alice's seal: it does not exist in his bucket.
   const cross = await bob("POST", "/api/execute", { seal_id: seal.id, tool: seal.tool, args: seal.args });
   assert.equal(cross.json.reason, "unknown_seal");

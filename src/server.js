@@ -17,7 +17,9 @@ const gate = new Sealbound({
   secret: process.env.SEALBOUND_SECRET || null,
   trustProvider: process.env.SEALBOUND_WELLKNOWN === "off" ? null : wellknownProvider(),
 });
-const handleApi = createApi(gate);
+// SEALBOUND_APPROVER_TOKEN set = production posture (approve/reject need
+// the token); unset = local demo, approval unauthenticated and labelled.
+const handleApi = createApi(gate, { approverToken: process.env.SEALBOUND_APPROVER_TOKEN || null });
 const PORT = Number(process.env.PORT || 8787);
 
 const json = (res, status, body) => {
@@ -38,7 +40,7 @@ const server = createServer(async (req, res) => {
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
       return res.end(html);
     }
-    const result = await handleApi(req.method, url.pathname, req.method === "POST" ? await readBody(req) : {});
+    const result = await handleApi(req.method, url.pathname, req.method === "POST" ? await readBody(req) : {}, req.headers);
     if (result) return json(res, result.status, result.body);
     json(res, 404, { error: "not found" });
   } catch (err) {

@@ -32,6 +32,11 @@ export const TOOLS = {
   purge_database:  { risk: "forbidden", label: "Purge entire database" },
 };
 const REFUND_CEILING_CENTS = 100_000; // $1,000 hard ceiling, above = forbidden
+export const TTL_MIN_SECONDS = 10;
+export const TTL_MAX_SECONDS = 600;
+const clampTtl = (ttl) =>
+  Number.isFinite(ttl) ? Math.min(TTL_MAX_SECONDS, Math.max(TTL_MIN_SECONDS, ttl)) : 120;
+const has = (obj, key) => typeof key === "string" && Object.hasOwn(obj, key);
 
 function seedSandbox() {
   return {
@@ -93,6 +98,7 @@ export class Sealbound {
     this.receipts = new Map();  // receipt id -> receipt
     this.audit = [];            // append-only hash chain
     this.seq = 0;
+    this._logQueue = Promise.resolve();
   }
 
   // Register a custom tool ("bring your own API"). spec:
@@ -124,7 +130,8 @@ export class Sealbound {
   }
 
   toolSpec(tool) {
-    return this.customTools.get(tool) ?? TOOLS[tool] ?? null;
+    // hasOwn guard: "toString"/"__proto__" must not resolve via the prototype.
+    return this.customTools.get(tool) ?? (has(TOOLS, tool) ? TOOLS[tool] : null);
   }
 
   // JSON snapshot of all mutable state, so a stateless host (Cloudflare
@@ -133,7 +140,7 @@ export class Sealbound {
     return JSON.stringify({
       sandbox: this.sandbox,
       proposals: [...this.proposals.values()],
-      seals: [...this.seals.values()],
+      seals: [...this.seals.values()].map(({ executing, ...s }) => s),
       receipts: [...this.receipts.values()],
       audit: this.audit,
       seq: this.seq,
@@ -144,18 +151,27 @@ export class Sealbound {
     const s = JSON.parse(json);
     this.sandbox = s.sandbox;
     this.proposals = new Map(s.proposals.map((p) => [p.id, p]));
-    this.seals = new Map(s.seals.map((x) => [x.id, x]));
+    this.seals = new Map(s.seals.map((x) => [x.id, { ...x, executing: false }]));
     this.receipts = new Map(s.receipts.map((r) => [r.receipt_id, r]));
     this.audit = s.audit;
     this.seq = s.seq;
+    this._logQueue = Promise.resolve();
   }
 
-  async log(type, data) {
-    const prev = this.audit.length ? this.audit[this.audit.length - 1].hash : "GENESIS";
-    const entry = { seq: ++this.seq, ts: new Date(this.now()).toISOString(), type, data, prev };
-    entry.hash = await sha256(canonical(entry));
-    this.audit.push(entry);
-    return entry;
+  // Serialized through a queue: concurrent callers (e.g. two executions of
+  // one seal) must not interleave seq/prev assignment with the hash await,
+  // or the chain would fork.
+  log(type, data) {
+    const run = async () => {
+      const prev = this.audit.length ? this.audit[this.audit.length - 1].hash : "GENESIS";
+      const entry = { seq: ++this.seq, ts: new Date(this.now()).toISOString(), type, data, prev };
+      entry.hash = await sha256(canonical(entry));
+      this.audit.push(entry);
+      return entry;
+    };
+    const result = this._logQueue.then(run, run);
+    this._logQueue = result.catch(() => {});
+    return result;
   }
 
   // ---- expected-effect preview: computed from live state at proposal time,
@@ -165,8 +181,8 @@ export class Sealbound {
     if (custom) return custom.preview(args);
     const s = this.sandbox;
     if (tool === "issue_refund") {
+      if (!has(s.orders, args.order_id)) throw new Error(`unknown order ${args.order_id}`);
       const order = s.orders[args.order_id];
-      if (!order) throw new Error(`unknown order ${args.order_id}`);
       const cust = s.customers[order.customer];
       return {
         kind: "refund",
@@ -182,7 +198,7 @@ export class Sealbound {
     if (tool === "delete_files") {
       const files = [];
       for (const path of args.paths) {
-        if (!(path in s.files)) throw new Error(`unknown file ${path}`);
+        if (!has(s.files, path)) throw new Error(`unknown file ${path}`);
         files.push({ path, sha256: await sha256(s.files[path]) });
       }
       return { kind: "delete_files", files };
@@ -190,14 +206,60 @@ export class Sealbound {
     throw new Error(`no preview for ${tool}`);
   }
 
-  async propose({ tool, args, agent = "agent", ttl_seconds = 120 }) {
+  // Built-in argument validation at propose time. Returns a forbidden
+  // reason string, or null when valid. Unknown orders throw a clean Error
+  // (never a TypeError from prototype lookups like "__proto__").
+  validateBuiltin(tool, args) {
+    if (!args || typeof args !== "object" || Array.isArray(args)) return "args must be an object";
+    const s = this.sandbox;
+    if (tool === "lookup_order") {
+      if (!has(s.orders, args.order_id)) throw new Error(`unknown order ${args.order_id}`);
+      return null;
+    }
+    if (tool === "issue_refund") {
+      if (!has(s.orders, args.order_id)) throw new Error(`unknown order ${args.order_id}`);
+      const order = s.orders[args.order_id];
+      if (!Number.isInteger(args.amount_cents) || args.amount_cents <= 0) {
+        return "amount_cents must be a positive integer (cents)";
+      }
+      if (args.amount_cents > REFUND_CEILING_CENTS) return "amount exceeds the $1,000 hard ceiling";
+      if (args.amount_cents > order.total_cents - order.refunded_cents) {
+        return "amount exceeds the remaining refundable balance for this order";
+      }
+      return null;
+    }
+    if (tool === "delete_files") {
+      if (!Array.isArray(args.paths) || args.paths.length === 0) {
+        return "paths must be a non-empty array of file paths";
+      }
+      if (args.paths.some((p) => typeof p !== "string" || !p)) {
+        return "paths must be non-empty strings";
+      }
+      if (new Set(args.paths).size !== args.paths.length) return "paths must not contain duplicates";
+      const unknown = args.paths.find((p) => !has(s.files, p));
+      if (unknown) return `unknown file ${unknown}`;
+      return null;
+    }
+    return null;
+  }
+
+  async propose({ tool, args = {}, agent = "agent", ttl_seconds = 120 }, { trustSignal = null } = {}) {
     const spec = this.toolSpec(tool);
     if (!spec) throw new Error(`unknown tool ${tool}`);
+    // TTL is clamped: the proposing agent cannot mint a decade-long approval.
+    ttl_seconds = clampTtl(ttl_seconds);
 
-    if (spec.risk === "forbidden" || (tool === "issue_refund" && args.amount_cents > REFUND_CEILING_CENTS)) {
-      const reason = spec.risk === "forbidden" ? "tool is on the forbidden list" : "amount exceeds the $1,000 hard ceiling";
+    if (spec.risk === "forbidden") {
+      const reason = "tool is on the forbidden list";
       await this.log("PROPOSAL_FORBIDDEN", { tool, args, agent, reason });
       return { status: "forbidden", tool, reason };
+    }
+    if (!spec.custom) {
+      const invalid = this.validateBuiltin(tool, args);
+      if (invalid) {
+        await this.log("PROPOSAL_FORBIDDEN", { tool, args, agent, reason: invalid });
+        return { status: "forbidden", tool, reason: invalid };
+      }
     }
 
     if (spec.risk === "read") {
@@ -207,7 +269,7 @@ export class Sealbound {
     }
 
     const expected_effect = await this.preview(tool, args);
-    const trust_signal = await this.trustSignal(tool, args);
+    const trust_signal = trustSignal ?? (await this.trustSignal(tool, args));
     const proposal = {
       id: id("prop"), tool, args, agent, expected_effect, trust_signal,
       status: "pending", created_at: new Date(this.now()).toISOString(),
@@ -220,8 +282,8 @@ export class Sealbound {
 
   executeRead(tool, args) {
     if (tool === "lookup_order") {
+      if (!has(this.sandbox.orders, args.order_id)) throw new Error(`unknown order ${args.order_id}`);
       const o = this.sandbox.orders[args.order_id];
-      if (!o) throw new Error(`unknown order ${args.order_id}`);
       return { order_id: args.order_id, ...o, customer_name: this.sandbox.customers[o.customer].name };
     }
     throw new Error(`not a read tool: ${tool}`);
@@ -230,12 +292,14 @@ export class Sealbound {
   async approve(proposalId, approver = "human") {
     const p = this.proposals.get(proposalId);
     if (!p) throw new Error("unknown proposal");
+    if (typeof approver !== "string" || !approver.trim()) throw new Error("approver must be a non-empty name");
     // Separation of duties: the proposing agent can never be its approver.
     if (approver === p.agent) {
       await this.log("APPROVAL_SELF_ATTEMPT", { proposal_id: p.id, agent: p.agent });
       throw new Error("separation of duties: the proposing agent cannot approve its own proposal");
     }
     if (p.status !== "pending") throw new Error(`proposal is ${p.status}, cannot approve`);
+    p.status = "approving"; // synchronous claim: concurrent approves cannot both seal
     const expires_at = new Date(this.now() + p.ttl_seconds * 1000).toISOString();
     const sealed = {
       proposal_id: p.id, tool: p.tool, args: p.args,
@@ -252,6 +316,7 @@ export class Sealbound {
       used: false,
     };
     seal.signature = await hmac(this.secret, seal.binding_hash);
+    seal.executing = false;
     p.status = "approved";
     p.seal_id = seal.id;
     this.seals.set(seal.id, seal);
@@ -260,11 +325,26 @@ export class Sealbound {
   }
 
   async rejectProposal(proposalId, approver = "human") {
+    if (typeof approver !== "string" || !approver.trim()) throw new Error("approver must be a non-empty name");
     const p = this.proposals.get(proposalId);
     if (!p || p.status !== "pending") throw new Error("proposal not pending");
     p.status = "rejected_by_human";
     await this.log("REJECTED_BY_HUMAN", { proposal_id: p.id, approver });
     return p;
+  }
+
+  // Demo/test helper: simulate time passing for one seal by re-sealing it
+  // with a past expiry (binding + signature recomputed, attempt logged).
+  // Trusted server-side callers only; not exposed over MCP or the JSON API.
+  async forceExpireSeal(sealId) {
+    const seal = this.seals.get(sealId);
+    if (!seal) throw new Error("unknown seal");
+    seal.expires_at = new Date(this.now() - 1000).toISOString();
+    const { id: _id, binding_hash: _bh, signature: _sig, used: _u, executing: _e, ...sealed } = seal;
+    seal.binding_hash = await sha256(canonical(sealed));
+    seal.signature = await hmac(this.secret, seal.binding_hash);
+    await this.log("APPROVAL_FORCE_EXPIRED", { seal_id: sealId, note: "demo simulation of elapsed time" });
+    return seal;
   }
 
   // Execution gate. Presented tool+args must match the sealed ones exactly.
@@ -275,39 +355,49 @@ export class Sealbound {
       return { status: "rejected", reason, detail };
     };
     if (!seal) return deny("unknown_seal", "no such approval seal");
-    if (seal.used) return deny("replay", "this approval was already used; approvals are single-use");
-    if (this.now() > Date.parse(seal.expires_at)) return deny("expired", `approval expired at ${seal.expires_at}`);
-    if (tool !== seal.tool || canonical(args) !== canonical(seal.args)) {
-      return deny("tampered", `approved ${seal.tool} ${canonical(seal.args)} but execution presented ${tool} ${canonical(args)}`);
-    }
-    // Recompute the binding to be sure the seal itself was not altered in storage.
-    const { id: _id, binding_hash, signature, used: _used, ...sealed } = seal;
-    if ((await sha256(canonical(sealed))) !== binding_hash) return deny("seal_corrupt", "seal contents do not match its binding hash");
-    if ((await hmac(this.secret, binding_hash)) !== signature) return deny("bad_signature", "seal signature invalid");
-
-    seal.used = true;
-    const custom = this.customTools.get(seal.tool);
-    let execution;
+    // Synchronous claim before any await: a second concurrent execution of
+    // the same seal sees `executing` and is rejected as replay, so one
+    // approval can never move money twice. A rejected attempt (tamper,
+    // expiry, corrupt seal) releases the claim — it does not burn the seal.
+    if (seal.used || seal.executing) return deny("replay", "this approval was already used; approvals are single-use");
+    seal.executing = true;
     try {
-      execution = custom ? await custom.execute(seal.args) : this.applyEffect(seal.tool, seal.args);
-    } catch (err) {
-      execution = { error: String(err.message || err) };
-      await this.log("EXECUTION_FAILED", { seal_id, tool: seal.tool, args: seal.args, execution });
-      const verification = { verdict: "unverifiable", checks: [], note: `execution failed: ${execution.error}` };
+      if (this.now() > Date.parse(seal.expires_at)) return await deny("expired", `approval expired at ${seal.expires_at}`);
+      if (tool !== seal.tool || canonical(args) !== canonical(seal.args)) {
+        return await deny("tampered", `approved ${seal.tool} ${canonical(seal.args)} but execution presented ${tool} ${canonical(args)}`);
+      }
+      // Recompute the binding to be sure the seal itself was not altered in storage.
+      const { id: _id, binding_hash, signature, used: _used, executing: _ex, ...sealed } = seal;
+      if ((await sha256(canonical(sealed))) !== binding_hash) return await deny("seal_corrupt", "seal contents do not match its binding hash");
+      if ((await hmac(this.secret, binding_hash)) !== signature) return await deny("bad_signature", "seal signature invalid");
+
+      seal.used = true;
+      const custom = this.customTools.get(seal.tool);
+      let execution;
+      try {
+        execution = custom ? await custom.execute(seal.args) : this.applyEffect(seal.tool, seal.args);
+      } catch (err) {
+        execution = { error: String(err.message || err) };
+        await this.log("EXECUTION_FAILED", { seal_id, tool: seal.tool, args: seal.args, execution });
+        const verification = { verdict: "unverifiable", checks: [], note: `execution failed: ${execution.error}` };
+        await this.log("VERIFIED", { seal_id, verdict: verification.verdict, checks: verification.checks });
+        const receipt = await this.makeReceipt(seal, execution, verification);
+        return { status: "execution_failed", execution, verification, receipt };
+      }
+      await this.log("EXECUTED", { seal_id, tool: seal.tool, args: seal.args, execution });
+      const verification = await this.verifyEffect(seal.expected_effect, { tool: seal.tool, args: seal.args, result: execution });
       await this.log("VERIFIED", { seal_id, verdict: verification.verdict, checks: verification.checks });
       const receipt = await this.makeReceipt(seal, execution, verification);
-      return { status: "execution_failed", execution, verification, receipt };
+      return { status: "executed", execution, verification, receipt };
+    } finally {
+      seal.executing = false;
     }
-    await this.log("EXECUTED", { seal_id, tool: seal.tool, args: seal.args, execution });
-    const verification = await this.verifyEffect(seal.expected_effect, { tool: seal.tool, args: seal.args, result: execution });
-    await this.log("VERIFIED", { seal_id, verdict: verification.verdict, checks: verification.checks });
-    const receipt = await this.makeReceipt(seal, execution, verification);
-    return { status: "executed", execution, verification, receipt };
   }
 
   applyEffect(tool, args) {
     const s = this.sandbox;
     if (tool === "issue_refund") {
+      if (!has(s.orders, args.order_id)) throw new Error(`unknown order ${args.order_id}`);
       const order = s.orders[args.order_id];
       const cust = s.customers[order.customer];
       s.store.balance_cents -= args.amount_cents;
@@ -351,14 +441,14 @@ export class Sealbound {
       checks.push({ name, expected: expectedVal, actual: actualVal, ok: expectedVal === actualVal });
 
     if (expected.kind === "refund") {
+      if (!has(s.orders, expected.order_id)) return { verdict: "unverifiable", checks, note: "order no longer exists" };
       const order = s.orders[expected.order_id];
-      if (!order) return { verdict: "unverifiable", checks, note: "order no longer exists" };
       const cust = Object.values(s.customers).find((c) => c.name === expected.customer_name);
       check("store balance (cents)", expected.store_balance_after_cents, s.store.balance_cents);
       check("customer balance (cents)", expected.customer_balance_after_cents, cust?.balance_cents);
       check("order refunded total (cents)", expected.order_refunded_after_cents, order.refunded_cents);
     } else if (expected.kind === "delete_files") {
-      for (const f of expected.files) check(`file absent: ${f.path}`, true, !(f.path in s.files));
+      for (const f of expected.files) check(`file absent: ${f.path}`, true, !has(s.files, f.path));
     } else {
       return { verdict: "unverifiable", checks, note: `no verifier for ${expected.kind}` };
     }
@@ -415,7 +505,18 @@ export class Sealbound {
       if ((await hmac(secret, a.binding_hash)) !== a.signature) problems.push("approval signature invalid");
       if ((await hmac(secret, receipt_hash)) !== receipt_signature) problems.push("receipt signature invalid");
     }
-    return { valid: problems.length === 0, problems, signature_checked: Boolean(secret) };
+    return {
+      valid: problems.length === 0,
+      problems,
+      signature_checked: Boolean(secret),
+      // Honest scope: without the secret this only proves the receipt is
+      // internally consistent (tamper-evident), not that Sealbound issued
+      // it — a forged receipt with recomputed hashes passes. Authenticity
+      // requires the deployment secret.
+      note: secret
+        ? "hashes and HMAC signatures checked against the deployment secret"
+        : "signature NOT checked (no secret): hash consistency only — detects tampering, does not prove authenticity",
+    };
   }
 
   async verifyAuditChain() {
@@ -434,7 +535,7 @@ export class Sealbound {
       registered_tools: [...this.customTools.entries()].map(([name, s]) => ({ name, risk: s.risk, label: s.label })),
       sandbox: this.sandbox,
       proposals: [...this.proposals.values()],
-      seals: [...this.seals.values()].map(({ signature, ...s }) => s),
+      seals: [...this.seals.values()].map(({ signature, executing, ...s }) => s),
       receipts: [...this.receipts.values()],
       audit: this.audit,
     };

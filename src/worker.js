@@ -6,6 +6,9 @@
 // Deploy (see README "Deploy"): wrangler deploy, with the Cloudflare token
 // supplied via environment variable — never committed to this repo.
 // Optional Worker vars/secrets: SEALBOUND_SECRET (signing secret),
+// SEALBOUND_APPROVER_TOKEN (when set, /api/approve + /api/reject require
+// it — production posture; unset = public demo, approval unauthenticated
+// inside each visitor's own sandbox and labelled as such),
 // SEALBOUND_WELLKNOWN=off (disable the Wellknown trust lookup).
 import { Sealbound } from "./core.js";
 import { createApi } from "./api.js";
@@ -36,6 +39,7 @@ function sessionIdFrom(request) {
 // clock / trust provider, without any Cloudflare account or network.
 export function createWorker({
   secret = null,
+  approverToken = null,
   trustProvider = undefined, // undefined = Wellknown on; null = off
   now = () => Date.now(),
   sessionTtlMs = DEFAULT_TTL_MS,
@@ -62,7 +66,7 @@ export function createWorker({
     if (bucket) sessions.delete(id); // re-insert to mark most-recently-seen
     else {
       const gate = new Sealbound({ secret, now, trustProvider: provider });
-      bucket = { gate, handleApi: createApi(gate) };
+      bucket = { gate, handleApi: createApi(gate, { approverToken }) };
     }
     bucket.lastSeen = t;
     sessions.set(id, bucket);
@@ -111,8 +115,11 @@ export function createWorker({
         if (row) bucket.gate.restore(row.state);
         else bucket.gate.reset();
       }
-      const result = await bucket.handleApi(request.method, url.pathname, body);
-      if (db && request.method === "POST" && result) {
+      const headersIn = Object.fromEntries(request.headers);
+      const result = await bucket.handleApi(request.method, url.pathname, body, headersIn);
+      // Persist on reads too: GET /api/state may seed the demo proposal,
+      // and it must survive landing on another isolate.
+      if (db && url.pathname.startsWith("/api/") && result) {
         await db.prepare(
           "INSERT INTO sessions (id, state, updated_at) VALUES (?, ?, ?) " +
           "ON CONFLICT(id) DO UPDATE SET state = excluded.state, updated_at = excluded.updated_at"
@@ -135,6 +142,7 @@ export default {
     if (!this._handler) {
       this._handler = createWorker({
         secret: env.SEALBOUND_SECRET || null,
+        approverToken: env.SEALBOUND_APPROVER_TOKEN || null,
         trustProvider: env.SEALBOUND_WELLKNOWN === "off" ? null : undefined,
         db: env.DB || null,
       });
