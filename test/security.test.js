@@ -233,3 +233,58 @@ test("seeded demo proposal: fresh state and reset both show an approval card", a
   assert.equal(after.proposals.filter((p) => p.status === "pending").length, 1);
   assert.equal(after.sandbox.store.balance_cents, 500_000);
 });
+
+test("aggregate over-refund: second approved full refund fails at execution, money unmoved", async () => {
+  const gate = fresh();
+  // ord_1002 total is 4900; both proposals pass propose-time validation
+  // because neither has executed yet.
+  const mk = () => gate.propose({
+    tool: "issue_refund", args: { order_id: "ord_1002", amount_cents: 4900 }, agent: "evil-agent",
+  });
+  const a = await mk();
+  const b = await mk();
+  const sealA = await gate.approve(a.proposal.id, "store-owner");
+  const sealB = await gate.approve(b.proposal.id, "store-owner");
+  const first = await gate.executeApproved({ seal_id: sealA.id, tool: "issue_refund", args: sealA.args });
+  assert.equal(first.status, "executed");
+  assert.equal(first.verification.verdict, "verified");
+  const storeAfterFirst = gate.sandbox.store.balance_cents;
+  const second = await gate.executeApproved({ seal_id: sealB.id, tool: "issue_refund", args: sealB.args });
+  assert.equal(second.status, "execution_failed");
+  assert.match(second.execution.error, /exceeds remaining refundable/);
+  assert.equal(second.verification.verdict, "unverifiable");
+  assert.ok(second.receipt);
+  // No money moved on the second execution; refunded total capped at total.
+  assert.equal(gate.sandbox.store.balance_cents, storeAfterFirst);
+  assert.equal(gate.sandbox.orders.ord_1002.refunded_cents, 4900);
+  assert.ok(gate.audit.some((e) => e.type === "EXECUTION_FAILED"));
+});
+
+test("double delete: second approved deletion of same file fails at execution", async () => {
+  const gate = fresh();
+  const mk = () => gate.propose({
+    tool: "delete_files", args: { paths: ["notes/keep-me.txt"] }, agent: "evil-agent",
+  });
+  const a = await mk();
+  const b = await mk();
+  const sealA = await gate.approve(a.proposal.id, "store-owner");
+  const sealB = await gate.approve(b.proposal.id, "store-owner");
+  const first = await gate.executeApproved({ seal_id: sealA.id, tool: "delete_files", args: sealA.args });
+  assert.equal(first.status, "executed");
+  const second = await gate.executeApproved({ seal_id: sealB.id, tool: "delete_files", args: sealB.args });
+  assert.equal(second.status, "execution_failed");
+  assert.match(second.execution.error, /no longer exists/);
+});
+
+test("whitespace variants cannot dodge separation of duties", async () => {
+  const gate = fresh();
+  const { proposal } = await gate.propose({
+    tool: "issue_refund", args: { order_id: "ord_1001", amount_cents: 5000 }, agent: " evil ",
+  });
+  assert.equal(proposal.agent, "evil"); // stored trimmed
+  await assert.rejects(() => gate.approve(proposal.id, " evil"), /separation of duties/);
+  await assert.rejects(() => gate.approve(proposal.id, "evil "), /separation of duties/);
+  await assert.rejects(() => gate.approve(proposal.id, "   "), /non-empty/);
+  const seal = await gate.approve(proposal.id, " store-owner ");
+  assert.equal(seal.approver, "store-owner"); // sealed trimmed
+});

@@ -244,6 +244,9 @@ class Sealbound {
   }
 
   async propose({ tool, args = {}, agent = "agent", ttl_seconds = 120 }, { trustSignal = null } = {}) {
+    // Names are stored trimmed so whitespace variants cannot dodge the
+    // separation-of-duties comparison at approve time.
+    agent = typeof agent === "string" && agent.trim() ? agent.trim() : "agent";
     const spec = this.toolSpec(tool);
     if (!spec) throw new Error(`unknown tool ${tool}`);
     // TTL is clamped: the proposing agent cannot mint a decade-long approval.
@@ -293,7 +296,11 @@ class Sealbound {
     const p = this.proposals.get(proposalId);
     if (!p) throw new Error("unknown proposal");
     if (typeof approver !== "string" || !approver.trim()) throw new Error("approver must be a non-empty name");
-    // Separation of duties: the proposing agent can never be its approver.
+    approver = approver.trim();
+    // Separation of duties: the proposing agent cannot approve its own
+    // proposal under the same (trimmed) name. This is a name check, not
+    // authentication — the approver token (MCP / production HTTP) is the
+    // real gate; the name check stops the honest-mistake and rename cases.
     if (approver === p.agent) {
       await this.log("APPROVAL_SELF_ATTEMPT", { proposal_id: p.id, agent: p.agent });
       throw new Error("separation of duties: the proposing agent cannot approve its own proposal");
@@ -326,6 +333,7 @@ class Sealbound {
 
   async rejectProposal(proposalId, approver = "human") {
     if (typeof approver !== "string" || !approver.trim()) throw new Error("approver must be a non-empty name");
+    approver = approver.trim();
     const p = this.proposals.get(proposalId);
     if (!p || p.status !== "pending") throw new Error("proposal not pending");
     p.status = "rejected_by_human";
@@ -399,6 +407,14 @@ class Sealbound {
     if (tool === "issue_refund") {
       if (!has(s.orders, args.order_id)) throw new Error(`unknown order ${args.order_id}`);
       const order = s.orders[args.order_id];
+      // Execution-time re-check: propose-time validation cannot see other
+      // pending proposals, so two approved full refunds could otherwise
+      // aggregate past the order total. Refuse before any money moves.
+      if (order.refunded_cents + args.amount_cents > order.total_cents) {
+        throw new Error(
+          `refund exceeds remaining refundable balance for ${args.order_id}: ` +
+          `already refunded ${order.refunded_cents} of ${order.total_cents} cents`);
+      }
       const cust = s.customers[order.customer];
       s.store.balance_cents -= args.amount_cents;
       cust.balance_cents += args.amount_cents;
@@ -407,6 +423,11 @@ class Sealbound {
       return { refunded_cents: args.amount_cents, order_id: args.order_id };
     }
     if (tool === "delete_files") {
+      // Re-check existence at execution: a file deleted by an earlier
+      // approved action must not silently "succeed" again. Check all
+      // paths before deleting any, so a failure deletes nothing.
+      const missing = args.paths.find((path) => !has(s.files, path));
+      if (missing) throw new Error(`file no longer exists: ${missing}`);
       for (const path of args.paths) delete s.files[path];
       return { deleted: [...args.paths] };
     }

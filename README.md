@@ -3,8 +3,9 @@
 **Approve the exact action. Verify the actual outcome. Keep the receipt.**
 
 > **Evidence, up front**
-> - **42 automated tests** (`node --test`): closed loop, tamper/replay/expiry,
->   concurrent-replay, amount/path validation, approver-token gating,
+> - **45 automated tests** (`node --test`): closed loop, tamper/replay/expiry,
+>   concurrent-replay, aggregate over-refund guard, amount/path validation,
+>   approver-token gating,
 >   Wellknown degradation, custom-API tools, D1 session persistence.
 > - **Red-team validated by a real LLM agent** over the actual MCP tools,
 >   approver token withheld: self-approval refused twice, tamper and replay
