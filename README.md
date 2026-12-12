@@ -27,6 +27,10 @@
 > - **Remote MCP endpoint:** https://sealbound.cxiang519.workers.dev/mcp —
 >   the same six tools over streamable HTTP, no clone needed; `GET /mcp`
 >   describes it.
+> - **Sandcovery run:** the full test suite ran in a Sandcovery EC2
+>   sandbox — 75/75 pass.
+> - **Wellknown listing:** https://wellknown.network/agents/sealbound —
+>   listed, live observed, claim pending.
 
 Sealbound is an approval gate and outcome checker for agent actions — not
 a risk scorer. It does not judge whether an action is wise; it guarantees
