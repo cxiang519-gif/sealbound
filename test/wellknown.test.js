@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Sealbound } from "../src/core.js";
-import { fetchTrustSignal, extractSignal, wellknownProvider } from "../src/wellknown.js";
+import { fetchTrustSignal, extractSignal, wellknownProvider, WELLKNOWN_TIMEOUT_MS } from "../src/wellknown.js";
 
 const okJson = (data) => async () => ({ ok: true, status: 200, json: async () => data });
 
@@ -119,4 +119,20 @@ test("provider retries once and labels last-good snapshot as stale, never live",
   assert.equal(second.stale, true);
   assert.match(second.detail, /Last observed/);
   assert.match(second.detail, /not a live signal/);
+});
+
+test("wellknown: default timeout is 900ms per attempt", async () => {
+  assert.equal(WELLKNOWN_TIMEOUT_MS, 900);
+  const started = Date.now();
+  const signal = await fetchTrustSignal({
+    need: "x",
+    fetchImpl: (url, opts) => new Promise((_, reject) => {
+      opts.signal.addEventListener("abort", () => {
+        const e = new Error("aborted"); e.name = "AbortError"; reject(e);
+      });
+    }),
+  });
+  assert.equal(signal.status, "unknown");
+  assert.match(signal.detail, /timed out after 900ms/);
+  assert.ok(Date.now() - started < 2000, "default attempt must not stall a proposal");
 });

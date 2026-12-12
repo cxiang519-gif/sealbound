@@ -430,13 +430,24 @@ export class Sealbound {
       return {
         kind: "refund",
         intent_id: id("refund"),
-        order_id: args.order_id, customer_name: cust.name, item: order.item,
+        order_id: args.order_id, customer_id: order.customer, customer_name: cust.name, item: order.item,
         amount_cents: args.amount_cents,
+        order_refunded_before_cents: order.refunded_cents,
         store_balance_before_cents: s.store.balance_cents,
         store_balance_after_cents: s.store.balance_cents - args.amount_cents,
         customer_balance_before_cents: cust.balance_cents,
         customer_balance_after_cents: cust.balance_cents + args.amount_cents,
         order_refunded_after_cents: order.refunded_cents + args.amount_cents,
+        // Sealed precondition: the exact state the approver saw. If any
+        // of it moved before execution (e.g. another approved refund
+        // executed first), execution is refused as stale_precondition
+        // instead of moving money against a snapshot that no longer
+        // holds and then judging the honest execution "false".
+        precondition: {
+          store_balance_cents: s.store.balance_cents,
+          customer_balance_cents: cust.balance_cents,
+          order_refunded_cents: order.refunded_cents,
+        },
       };
     }
     if (tool === "delete_files") {
@@ -445,7 +456,10 @@ export class Sealbound {
         if (!has(s.files, path)) throw new Error(`unknown file ${path}`);
         files.push({ path, sha256: await sha256(s.files[path]) });
       }
-      return { kind: "delete_files", intent_id: id("delete"), files };
+      return {
+        kind: "delete_files", intent_id: id("delete"), files,
+        precondition: { files: files.map((f) => ({ ...f })) },
+      };
     }
     if (tool === "send_email") {
       return {
@@ -457,6 +471,7 @@ export class Sealbound {
         to: args.to, subject: args.subject,
         body_summary: args.body.slice(0, 120),
         body_sha256: await sha256(args.body),
+        precondition: null, // append-only outbox: no state to go stale
       };
     }
     if (tool === "update_record") {
@@ -469,6 +484,7 @@ export class Sealbound {
         field: args.field, before: cust[args.field], after: args.value,
         record_version_before: cust.record_version ?? 1,
         record_version_after: (cust.record_version ?? 1) + 1,
+        precondition: { field_value: cust[args.field], record_version: cust.record_version ?? 1 },
       };
     }
     if (tool === "transfer_funds") {
@@ -488,6 +504,10 @@ export class Sealbound {
         from_balance_after_cents: from.balance_cents - args.amount_cents,
         to_balance_before_cents: to.balance_cents,
         to_balance_after_cents: to.balance_cents + args.amount_cents,
+        precondition: {
+          from_balance_cents: from.balance_cents,
+          to_balance_cents: to.balance_cents,
+        },
       };
     }
     throw new Error(`no preview for ${tool}`);
@@ -683,6 +703,77 @@ export class Sealbound {
     return seal;
   }
 
+  // Precondition check: does the world still match the before-state the
+  // approver saw? Expected effects are absolute snapshots, so executing
+  // against a moved snapshot would move money and then verify "false"
+  // for an honest action. Refusing up front (seal consumed, re-propose
+  // and re-approve) keeps every executed action verifiable. Legacy
+  // seals without an explicit precondition derive it from the before
+  // fields already in the expected effect. Custom/HTTP tools: if the
+  // preview sealed a `before` object, preview is re-read (previews must
+  // be read-only) and compared field by field; no `before` = no check.
+  async checkPrecondition(seal) {
+    const e = seal.expected_effect || {};
+    const s = this.sandbox;
+    const checks = [];
+    const check = (name, expectedVal, actualVal) =>
+      checks.push({ name, expected: expectedVal, actual: actualVal, ok: canonical(expectedVal) === canonical(actualVal) });
+    const custom = this.customTools.get(seal.tool);
+    if (custom) {
+      if (!e.before || typeof e.before !== "object" || Array.isArray(e.before)) return { ok: true, checks };
+      let current;
+      try {
+        current = await custom.preview(seal.args);
+      } catch (err) {
+        return { ok: false, checks, detail: `cannot re-read precondition state: ${String(err.message || err)}` };
+      }
+      for (const [field, val] of Object.entries(e.before)) check(`before.${field}`, val, current?.before?.[field]);
+    } else if (e.kind === "refund") {
+      const pre = e.precondition || {
+        store_balance_cents: e.store_balance_before_cents,
+        customer_balance_cents: e.customer_balance_before_cents,
+        order_refunded_cents: e.order_refunded_before_cents,
+      };
+      const order = has(s.orders, e.order_id) ? s.orders[e.order_id] : null;
+      const cust = e.customer_id && has(s.customers, e.customer_id)
+        ? s.customers[e.customer_id]
+        : Object.values(s.customers).find((c) => c.name === e.customer_name);
+      check("store balance before (cents)", pre.store_balance_cents, s.store.balance_cents);
+      check("customer balance before (cents)", pre.customer_balance_cents, cust?.balance_cents);
+      if (pre.order_refunded_cents !== undefined) {
+        check("order refunded before (cents)", pre.order_refunded_cents, order?.refunded_cents);
+      }
+    } else if (e.kind === "transfer_funds") {
+      const pre = e.precondition || {
+        from_balance_cents: e.from_balance_before_cents,
+        to_balance_cents: e.to_balance_before_cents,
+      };
+      check("source balance before (cents)", pre.from_balance_cents,
+        has(s.accounts, e.from_account) ? s.accounts[e.from_account].balance_cents : undefined);
+      check("destination balance before (cents)", pre.to_balance_cents,
+        has(s.accounts, e.to_account) ? s.accounts[e.to_account].balance_cents : undefined);
+    } else if (e.kind === "update_record") {
+      const pre = e.precondition || { field_value: e.before, record_version: e.record_version_before };
+      const cust = has(s.customers, e.customer_id) ? s.customers[e.customer_id] : null;
+      check(`${e.field} before`, pre.field_value, cust?.[e.field]);
+      if (pre.record_version !== undefined) check("record version before", pre.record_version, cust?.record_version ?? 1);
+    } else if (e.kind === "delete_files") {
+      for (const f of e.precondition?.files || e.files || []) {
+        check(`file present: ${f.path}`, true, has(s.files, f.path));
+        if (has(s.files, f.path)) check(`file unchanged: ${f.path}`, f.sha256, await sha256(s.files[f.path]));
+      }
+    }
+    // send_email and unknown kinds: no precondition state to go stale.
+    const failed = checks.filter((c) => !c.ok);
+    return {
+      ok: failed.length === 0, checks,
+      ...(failed.length ? {
+        detail: "sealed precondition no longer holds: " +
+          failed.map((c) => `${c.name} expected ${JSON.stringify(c.expected)}, now ${JSON.stringify(c.actual)}`).join("; "),
+      } : {}),
+    };
+  }
+
   // Execution gate. Presented tool+args must match the sealed ones exactly.
   async executeApproved({ seal_id, tool, args }) {
     const seal = this.seals.get(seal_id);
@@ -706,6 +797,25 @@ export class Sealbound {
       const { id: _id, binding_hash, signature, used: _used, executing: _ex, ...sealed } = seal;
       if ((await sha256(canonical(sealed))) !== binding_hash) return await deny("seal_corrupt", "seal contents do not match its binding hash");
       if ((await hmac(this.secret, binding_hash)) !== signature) return await deny("bad_signature", "seal signature invalid");
+
+      // Stale-precondition refusal: the state the approver saw has moved
+      // (typically another approved action executed first). Nothing
+      // executes, no money moves, and the seal IS consumed — the action
+      // must be re-proposed against current state and re-approved. A
+      // receipt records the refusal so the attempt stays auditable.
+      const pre = await this.checkPrecondition(seal);
+      if (!pre.ok) {
+        seal.used = true;
+        const execution = { executed: false, error: pre.detail };
+        const verification = {
+          verdict: "unverifiable", checks: pre.checks,
+          note: "not executed: sealed precondition no longer holds; re-propose and re-approve against current state",
+        };
+        await this.log("EXECUTION_REJECTED", { seal_id, tool: seal.tool, args: seal.args, reason: "stale_precondition", detail: pre.detail, checks: pre.checks });
+        await this.log("VERIFIED", { seal_id, verdict: verification.verdict, checks: verification.checks });
+        const receipt = await this.makeReceipt(seal, execution, verification);
+        return { status: "rejected", reason: "stale_precondition", detail: pre.detail, checks: pre.checks, execution, verification, receipt };
+      }
 
       seal.used = true;
       const custom = this.customTools.get(seal.tool);
@@ -929,6 +1039,23 @@ export class Sealbound {
     const intentId = p.expected_effect?.intent_id ?? null;
     const entry = (this.sandbox.executions || []).find((e) =>
       e.proposal_id === proposal_id || (intentId && e.intent_id === intentId && e.proposal_id === proposal_id));
+    // If this proposal executed through the gate and was verified at
+    // execution time, that receipt is the evidence. Later legitimate
+    // actions move balances/records on; re-checking absolute snapshot
+    // state now would false-judge an honest, already-verified action.
+    const receipt = [...this.receipts.values()].find((r) => r.approval?.proposal_id === proposal_id);
+    if (entry && receipt) {
+      const checks = [
+        { name: "execution record bound to this proposal", expected: true, actual: true, ok: true },
+        { name: "receipt verification at execution time", expected: "verified", actual: receipt.verification?.verdict, ok: receipt.verification?.verdict === "verified" },
+      ];
+      const verification = {
+        verdict: receipt.verification?.verdict ?? "unverifiable", checks,
+        note: "judged on the execution-time receipt; later legitimate state movement does not revoke a verified execution",
+      };
+      await this.log("CLAIM_CHECKED", { proposal_id, claim, verdict: verification.verdict, checks });
+      return { status: "claim_checked", claim, verification };
+    }
     const world = await this.verifyEffect(p.expected_effect, { tool: p.tool, args: p.args, result: null });
     const checks = [
       { name: "execution record bound to this proposal", expected: true, actual: Boolean(entry), ok: Boolean(entry) },

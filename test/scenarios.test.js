@@ -129,7 +129,8 @@ test("scenarios: aggregate transfers cannot overdraw the source account", async 
   const first = await g.executeApproved({ seal_id: s1.id, tool: s1.tool, args: s1.args });
   assert.equal(first.status, "executed");
   const second = await g.executeApproved({ seal_id: s2.id, tool: s2.tool, args: s2.args });
-  assert.equal(second.status, "execution_failed"); // re-checked at execution
+  assert.equal(second.status, "rejected");
+  assert.equal(second.reason, "stale_precondition"); // precondition re-checked at execution
   assert.equal(g.sandbox.accounts.acct_ops.balance_cents, 40_000); // money unmoved
 });
 

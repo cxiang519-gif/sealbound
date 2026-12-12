@@ -1,7 +1,9 @@
-// Cloudflare Workers entry: demo UI + JSON API, one isolated sandbox per
-// visitor session, persisted in D1 when bound so isolates share state
-// (in-memory buckets are the fallback). No accounts, no personal data:
-// the session id is a random cookie value that only selects the sandbox.
+// Cloudflare Workers entry: demo UI + JSON API + remote MCP endpoint
+// (POST /mcp, JSON-RPC 2.0), one isolated sandbox per visitor session,
+// persisted in D1 when bound so isolates share state (in-memory buckets
+// are the fallback). No accounts, no personal data: the session id is a
+// random cookie value (or Mcp-Session-Id header for MCP hosts that do
+// not keep cookies) that only selects the sandbox.
 //
 // Deploy (see README "Deploy"): wrangler deploy, with the Cloudflare token
 // supplied via environment variable — never committed to this repo.
@@ -13,6 +15,7 @@
 import { Sealbound } from "./core.js";
 import { createApi } from "./api.js";
 import { wellknownProvider } from "./wellknown.js";
+import { handleMcpRequest, MCP_TOOLS, MCP_DEMO_NOTE } from "./mcp-tools.js";
 import { INDEX_HTML } from "./ui.js";
 
 const COOKIE = "sb_session";
@@ -32,6 +35,10 @@ function sessionIdFrom(request) {
       if (SESSION_ID_RE.test(value)) return value;
     }
   }
+  // MCP hosts often do not persist cookies; the streamable-HTTP
+  // Mcp-Session-Id header carries the same sandbox selector instead.
+  const mcpSession = request.headers.get("mcp-session-id") || "";
+  if (SESSION_ID_RE.test(mcpSession)) return mcpSession;
   return null;
 }
 
@@ -100,7 +107,47 @@ export function createWorker({
     const bucket = bucketFor(id, t);
     sweep(t); // enforce the cap after adding (current bucket is newest, kept)
     const cookie = `${COOKIE}=${id}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(sessionTtlMs / 1000)}`;
-    const headers = { "set-cookie": cookie };
+    const headers = { "set-cookie": cookie, "mcp-session-id": id };
+
+    // One dispatch for the JSON API and the remote MCP endpoint, so both
+    // run against the same session sandbox and the same D1 CAS path.
+    // Returns { status, body } (body null = 202, notification accepted)
+    // or null when the path is not a known route.
+    async function dispatch(method, pathname, body, headersIn) {
+      if (pathname === "/mcp") {
+        if (method === "GET") {
+          return { status: 200, body: {
+            name: "sealbound",
+            transport: "streamable-http (JSON-RPC 2.0 over POST, no server push)",
+            endpoint: "POST /mcp",
+            methods: ["initialize", "notifications/initialized", "tools/list", "tools/call", "ping"],
+            tools: MCP_TOOLS.map((t) => t.name),
+            session: "Send the Mcp-Session-Id response header (or the sb_session cookie) back on every request to stay in the same isolated sandbox.",
+            approval: approverToken
+              ? "approve_action requires the operator-held approver token (x-approver-token header or approver_token argument)."
+              : MCP_DEMO_NOTE,
+            demo: "https://sealbound.cxiang519.workers.dev/",
+            repository: "https://github.com/cxiang519-gif/sealbound",
+          } };
+        }
+        if (method !== "POST") return { status: 405, body: { error: "method not allowed: POST JSON-RPC to /mcp" } };
+        const opts = { approverToken, demoMode: !approverToken, headers: headersIn };
+        if (Array.isArray(body)) {
+          const out = [];
+          for (const req of body) {
+            const res = await handleMcpRequest(bucket.gate, req, opts);
+            if (res) out.push(res);
+          }
+          return out.length ? { status: 200, body: out } : { status: 202, body: null };
+        }
+        const res = await handleMcpRequest(bucket.gate, body, opts);
+        return res ? { status: 200, body: res } : { status: 202, body: null };
+      }
+      return bucket.handleApi(method, pathname, body, headersIn);
+    }
+    const respond = (result) => result.body === null
+      ? new Response(null, { status: result.status, headers })
+      : Response.json(result.body, { status: result.status, headers });
 
     try {
       const url = new URL(request.url);
@@ -114,13 +161,21 @@ export function createWorker({
         const text = await request.text();
         if (text) {
           try { body = JSON.parse(text); }
-          catch { return Response.json({ error: "invalid JSON body" }, { status: 400, headers }); }
+          catch {
+            if (url.pathname === "/mcp") {
+              return Response.json(
+                { jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error: invalid JSON" } },
+                { status: 400, headers });
+            }
+            return Response.json({ error: "invalid JSON body" }, { status: 400, headers });
+          }
         }
       }
       const headersIn = Object.fromEntries(request.headers);
-      if (!(db && url.pathname.startsWith("/api/"))) {
-        const result = await bucket.handleApi(request.method, url.pathname, body, headersIn);
-        if (result) return Response.json(result.body, { status: result.status, headers });
+      const stateful = url.pathname.startsWith("/api/") || url.pathname === "/mcp";
+      if (!(db && stateful)) {
+        const result = await dispatch(request.method, url.pathname, body, headersIn);
+        if (result) return respond(result);
         return Response.json({ error: "not found" }, { status: 404, headers });
       }
       await ensureVersionColumn();
@@ -151,14 +206,14 @@ export function createWorker({
         const row = await db.prepare("SELECT state, version FROM sessions WHERE id = ?").bind(id).first();
         if (row) bucket.gate.restore(row.state);
         else bucket.gate.reset();
-        const result = await bucket.handleApi(request.method, url.pathname, body, headersIn);
+        const result = await dispatch(request.method, url.pathname, body, headersIn);
         if (!result) return Response.json({ error: "not found" }, { status: 404, headers });
         // Persist on reads too: GET /api/state may seed the demo proposal,
         // and it must survive landing on another isolate (seeded write
         // goes through the same CAS). Unchanged snapshots skip the write.
         const nextState = bucket.gate.serialize();
         if (row && nextState === row.state) {
-          return Response.json(result.body, { status: result.status, headers });
+          return respond(result);
         }
         let write;
         if (row) {
@@ -171,7 +226,7 @@ export function createWorker({
           ).bind(id, nextState, t).run();
         }
         const changes = write?.meta?.changes ?? write?.changes ?? 0;
-        if (changes > 0) return Response.json(result.body, { status: result.status, headers });
+        if (changes > 0) return respond(result);
         // Lost the race: jitter, then re-read the winner's snapshot and retry.
         await new Promise((r) => setTimeout(r, Math.random() * 10 * attempt));
       }

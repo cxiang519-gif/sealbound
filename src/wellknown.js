@@ -11,6 +11,11 @@
 // gate works exactly as before.
 
 export const WELLKNOWN_BASE = "https://wellknown.network";
+// Short timeout: the signal is approver context, never worth stalling a
+// proposal on. 900ms per attempt; the provider retries once, so the
+// worst-case added wait on a proposal is ~1.8s, then it degrades to
+// unknown / last-observed.
+export const WELLKNOWN_TIMEOUT_MS = 900;
 
 // What capability each gated tool corresponds to in the index. The sandbox
 // tools themselves are fictional, so the gate checks how tools offering this
@@ -104,7 +109,7 @@ export function extractSignal(data, need, checkedAt) {
 export async function fetchTrustSignal({
   need,
   fetchImpl = globalThis.fetch,
-  timeoutMs = 3000,
+  timeoutMs = WELLKNOWN_TIMEOUT_MS,
   baseUrl = WELLKNOWN_BASE,
   now = () => Date.now(),
 } = {}) {
@@ -143,7 +148,8 @@ export function wellknownProvider({ cacheMs = 60_000, lastGoodMaxAgeMs = 24 * 60
     if (hit && now() - hit.at < cacheMs) return hit.signal;
     let signal = await fetchTrustSignal({ need, ...opts });
     if (signal.status === "unknown") {
-      // One retry: a single timeout should not blank the approver's evidence.
+      // One retry at the same 900ms timeout: a single timeout should
+      // not blank the approver's evidence, and total wait stays ~1.8s.
       signal = await fetchTrustSignal({ need, ...opts });
     }
     if (signal.status !== "unknown") {

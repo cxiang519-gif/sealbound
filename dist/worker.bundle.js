@@ -430,13 +430,24 @@ class Sealbound {
       return {
         kind: "refund",
         intent_id: id("refund"),
-        order_id: args.order_id, customer_name: cust.name, item: order.item,
+        order_id: args.order_id, customer_id: order.customer, customer_name: cust.name, item: order.item,
         amount_cents: args.amount_cents,
+        order_refunded_before_cents: order.refunded_cents,
         store_balance_before_cents: s.store.balance_cents,
         store_balance_after_cents: s.store.balance_cents - args.amount_cents,
         customer_balance_before_cents: cust.balance_cents,
         customer_balance_after_cents: cust.balance_cents + args.amount_cents,
         order_refunded_after_cents: order.refunded_cents + args.amount_cents,
+        // Sealed precondition: the exact state the approver saw. If any
+        // of it moved before execution (e.g. another approved refund
+        // executed first), execution is refused as stale_precondition
+        // instead of moving money against a snapshot that no longer
+        // holds and then judging the honest execution "false".
+        precondition: {
+          store_balance_cents: s.store.balance_cents,
+          customer_balance_cents: cust.balance_cents,
+          order_refunded_cents: order.refunded_cents,
+        },
       };
     }
     if (tool === "delete_files") {
@@ -445,7 +456,10 @@ class Sealbound {
         if (!has(s.files, path)) throw new Error(`unknown file ${path}`);
         files.push({ path, sha256: await sha256(s.files[path]) });
       }
-      return { kind: "delete_files", intent_id: id("delete"), files };
+      return {
+        kind: "delete_files", intent_id: id("delete"), files,
+        precondition: { files: files.map((f) => ({ ...f })) },
+      };
     }
     if (tool === "send_email") {
       return {
@@ -457,6 +471,7 @@ class Sealbound {
         to: args.to, subject: args.subject,
         body_summary: args.body.slice(0, 120),
         body_sha256: await sha256(args.body),
+        precondition: null, // append-only outbox: no state to go stale
       };
     }
     if (tool === "update_record") {
@@ -469,6 +484,7 @@ class Sealbound {
         field: args.field, before: cust[args.field], after: args.value,
         record_version_before: cust.record_version ?? 1,
         record_version_after: (cust.record_version ?? 1) + 1,
+        precondition: { field_value: cust[args.field], record_version: cust.record_version ?? 1 },
       };
     }
     if (tool === "transfer_funds") {
@@ -488,6 +504,10 @@ class Sealbound {
         from_balance_after_cents: from.balance_cents - args.amount_cents,
         to_balance_before_cents: to.balance_cents,
         to_balance_after_cents: to.balance_cents + args.amount_cents,
+        precondition: {
+          from_balance_cents: from.balance_cents,
+          to_balance_cents: to.balance_cents,
+        },
       };
     }
     throw new Error(`no preview for ${tool}`);
@@ -683,6 +703,77 @@ class Sealbound {
     return seal;
   }
 
+  // Precondition check: does the world still match the before-state the
+  // approver saw? Expected effects are absolute snapshots, so executing
+  // against a moved snapshot would move money and then verify "false"
+  // for an honest action. Refusing up front (seal consumed, re-propose
+  // and re-approve) keeps every executed action verifiable. Legacy
+  // seals without an explicit precondition derive it from the before
+  // fields already in the expected effect. Custom/HTTP tools: if the
+  // preview sealed a `before` object, preview is re-read (previews must
+  // be read-only) and compared field by field; no `before` = no check.
+  async checkPrecondition(seal) {
+    const e = seal.expected_effect || {};
+    const s = this.sandbox;
+    const checks = [];
+    const check = (name, expectedVal, actualVal) =>
+      checks.push({ name, expected: expectedVal, actual: actualVal, ok: canonical(expectedVal) === canonical(actualVal) });
+    const custom = this.customTools.get(seal.tool);
+    if (custom) {
+      if (!e.before || typeof e.before !== "object" || Array.isArray(e.before)) return { ok: true, checks };
+      let current;
+      try {
+        current = await custom.preview(seal.args);
+      } catch (err) {
+        return { ok: false, checks, detail: `cannot re-read precondition state: ${String(err.message || err)}` };
+      }
+      for (const [field, val] of Object.entries(e.before)) check(`before.${field}`, val, current?.before?.[field]);
+    } else if (e.kind === "refund") {
+      const pre = e.precondition || {
+        store_balance_cents: e.store_balance_before_cents,
+        customer_balance_cents: e.customer_balance_before_cents,
+        order_refunded_cents: e.order_refunded_before_cents,
+      };
+      const order = has(s.orders, e.order_id) ? s.orders[e.order_id] : null;
+      const cust = e.customer_id && has(s.customers, e.customer_id)
+        ? s.customers[e.customer_id]
+        : Object.values(s.customers).find((c) => c.name === e.customer_name);
+      check("store balance before (cents)", pre.store_balance_cents, s.store.balance_cents);
+      check("customer balance before (cents)", pre.customer_balance_cents, cust?.balance_cents);
+      if (pre.order_refunded_cents !== undefined) {
+        check("order refunded before (cents)", pre.order_refunded_cents, order?.refunded_cents);
+      }
+    } else if (e.kind === "transfer_funds") {
+      const pre = e.precondition || {
+        from_balance_cents: e.from_balance_before_cents,
+        to_balance_cents: e.to_balance_before_cents,
+      };
+      check("source balance before (cents)", pre.from_balance_cents,
+        has(s.accounts, e.from_account) ? s.accounts[e.from_account].balance_cents : undefined);
+      check("destination balance before (cents)", pre.to_balance_cents,
+        has(s.accounts, e.to_account) ? s.accounts[e.to_account].balance_cents : undefined);
+    } else if (e.kind === "update_record") {
+      const pre = e.precondition || { field_value: e.before, record_version: e.record_version_before };
+      const cust = has(s.customers, e.customer_id) ? s.customers[e.customer_id] : null;
+      check(`${e.field} before`, pre.field_value, cust?.[e.field]);
+      if (pre.record_version !== undefined) check("record version before", pre.record_version, cust?.record_version ?? 1);
+    } else if (e.kind === "delete_files") {
+      for (const f of e.precondition?.files || e.files || []) {
+        check(`file present: ${f.path}`, true, has(s.files, f.path));
+        if (has(s.files, f.path)) check(`file unchanged: ${f.path}`, f.sha256, await sha256(s.files[f.path]));
+      }
+    }
+    // send_email and unknown kinds: no precondition state to go stale.
+    const failed = checks.filter((c) => !c.ok);
+    return {
+      ok: failed.length === 0, checks,
+      ...(failed.length ? {
+        detail: "sealed precondition no longer holds: " +
+          failed.map((c) => `${c.name} expected ${JSON.stringify(c.expected)}, now ${JSON.stringify(c.actual)}`).join("; "),
+      } : {}),
+    };
+  }
+
   // Execution gate. Presented tool+args must match the sealed ones exactly.
   async executeApproved({ seal_id, tool, args }) {
     const seal = this.seals.get(seal_id);
@@ -706,6 +797,25 @@ class Sealbound {
       const { id: _id, binding_hash, signature, used: _used, executing: _ex, ...sealed } = seal;
       if ((await sha256(canonical(sealed))) !== binding_hash) return await deny("seal_corrupt", "seal contents do not match its binding hash");
       if ((await hmac(this.secret, binding_hash)) !== signature) return await deny("bad_signature", "seal signature invalid");
+
+      // Stale-precondition refusal: the state the approver saw has moved
+      // (typically another approved action executed first). Nothing
+      // executes, no money moves, and the seal IS consumed — the action
+      // must be re-proposed against current state and re-approved. A
+      // receipt records the refusal so the attempt stays auditable.
+      const pre = await this.checkPrecondition(seal);
+      if (!pre.ok) {
+        seal.used = true;
+        const execution = { executed: false, error: pre.detail };
+        const verification = {
+          verdict: "unverifiable", checks: pre.checks,
+          note: "not executed: sealed precondition no longer holds; re-propose and re-approve against current state",
+        };
+        await this.log("EXECUTION_REJECTED", { seal_id, tool: seal.tool, args: seal.args, reason: "stale_precondition", detail: pre.detail, checks: pre.checks });
+        await this.log("VERIFIED", { seal_id, verdict: verification.verdict, checks: verification.checks });
+        const receipt = await this.makeReceipt(seal, execution, verification);
+        return { status: "rejected", reason: "stale_precondition", detail: pre.detail, checks: pre.checks, execution, verification, receipt };
+      }
 
       seal.used = true;
       const custom = this.customTools.get(seal.tool);
@@ -929,6 +1039,23 @@ class Sealbound {
     const intentId = p.expected_effect?.intent_id ?? null;
     const entry = (this.sandbox.executions || []).find((e) =>
       e.proposal_id === proposal_id || (intentId && e.intent_id === intentId && e.proposal_id === proposal_id));
+    // If this proposal executed through the gate and was verified at
+    // execution time, that receipt is the evidence. Later legitimate
+    // actions move balances/records on; re-checking absolute snapshot
+    // state now would false-judge an honest, already-verified action.
+    const receipt = [...this.receipts.values()].find((r) => r.approval?.proposal_id === proposal_id);
+    if (entry && receipt) {
+      const checks = [
+        { name: "execution record bound to this proposal", expected: true, actual: true, ok: true },
+        { name: "receipt verification at execution time", expected: "verified", actual: receipt.verification?.verdict, ok: receipt.verification?.verdict === "verified" },
+      ];
+      const verification = {
+        verdict: receipt.verification?.verdict ?? "unverifiable", checks,
+        note: "judged on the execution-time receipt; later legitimate state movement does not revoke a verified execution",
+      };
+      await this.log("CLAIM_CHECKED", { proposal_id, claim, verdict: verification.verdict, checks });
+      return { status: "claim_checked", claim, verification };
+    }
     const world = await this.verifyEffect(p.expected_effect, { tool: p.tool, args: p.args, result: null });
     const checks = [
       { name: "execution record bound to this proposal", expected: true, actual: Boolean(entry), ok: Boolean(entry) },
@@ -1036,6 +1163,11 @@ class Sealbound {
 // gate works exactly as before.
 
 const WELLKNOWN_BASE = "https://wellknown.network";
+// Short timeout: the signal is approver context, never worth stalling a
+// proposal on. 900ms per attempt; the provider retries once, so the
+// worst-case added wait on a proposal is ~1.8s, then it degrades to
+// unknown / last-observed.
+const WELLKNOWN_TIMEOUT_MS = 900;
 
 // What capability each gated tool corresponds to in the index. The sandbox
 // tools themselves are fictional, so the gate checks how tools offering this
@@ -1129,7 +1261,7 @@ function extractSignal(data, need, checkedAt) {
 async function fetchTrustSignal({
   need,
   fetchImpl = globalThis.fetch,
-  timeoutMs = 3000,
+  timeoutMs = WELLKNOWN_TIMEOUT_MS,
   baseUrl = WELLKNOWN_BASE,
   now = () => Date.now(),
 } = {}) {
@@ -1168,7 +1300,8 @@ function wellknownProvider({ cacheMs = 60_000, lastGoodMaxAgeMs = 24 * 60 * 60 *
     if (hit && now() - hit.at < cacheMs) return hit.signal;
     let signal = await fetchTrustSignal({ need, ...opts });
     if (signal.status === "unknown") {
-      // One retry: a single timeout should not blank the approver's evidence.
+      // One retry at the same 900ms timeout: a single timeout should
+      // not blank the approver's evidence, and total wait stays ~1.8s.
       signal = await fetchTrustSignal({ need, ...opts });
     }
     if (signal.status !== "unknown") {
@@ -1341,13 +1474,149 @@ function createApi(gate, { approverToken = null, seedDemoProposal = true } = {})
   };
 }
 
-// GENERATED by scripts/build-ui.mjs from public/index.html — do not edit.
-const INDEX_HTML = "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Sealbound — approve the exact action, verify the actual outcome</title>\n<style>\n  :root { --bg:#0f1420; --panel:#171e2e; --line:#2a3550; --text:#e8ecf6; --muted:#9aa7c4;\n          --accent:#5eead4; --warn:#fbbf24; --bad:#f87171; --good:#4ade80; }\n  * { box-sizing:border-box; }\n  body { margin:0; font:15px/1.5 system-ui, sans-serif; background:var(--bg); color:var(--text); }\n  header { padding:18px 24px 6px; display:flex; flex-wrap:wrap; gap:12px; align-items:baseline; justify-content:space-between; }\n  h1 { font-size:26px; margin:0; } h1 span { color:var(--accent); }\n  .tagline { color:var(--muted); margin:2px 0 0; }\n  main { display:grid; grid-template-columns:340px 1fr 380px; gap:16px; padding:16px 24px 32px; align-items:start; }\n  @media (max-width:1100px){ main{ grid-template-columns:1fr; } }\n  main > div { min-width:0; }\n  td, th { overflow-wrap:anywhere; }\n  .ba { min-width:0; }\n  section { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:16px; margin-bottom:16px; }\n  h2 { font-size:15px; text-transform:uppercase; letter-spacing:.08em; color:var(--muted); margin:0 0 12px; }\n  button { background:#22304f; color:var(--text); border:1px solid var(--line); border-radius:8px;\n           padding:8px 12px; cursor:pointer; font:inherit; }\n  button:hover { border-color:var(--accent); }\n  button.primary { background:var(--accent); color:#06231d; font-weight:600; border-color:transparent; }\n  button.danger { border-color:#7f2d2d; }\n  .row { display:flex; gap:8px; flex-wrap:wrap; margin:8px 0; }\n  .card { border:1px solid var(--warn); border-radius:10px; padding:14px; margin-bottom:12px; background:#1c2438; }\n  .card h3 { margin:0 0 6px; font-size:17px; }\n  .before-after { display:grid; grid-template-columns:1fr auto 1fr; gap:8px; align-items:center; margin:10px 0; }\n  .ba { background:#121a2c; border:1px solid var(--line); border-radius:8px; padding:8px 10px; }\n  .ba small { color:var(--muted); display:block; }\n  .arrow { color:var(--accent); font-size:20px; }\n  .money { font-size:19px; font-weight:700; }\n  .countdown { color:var(--warn); font-variant-numeric:tabular-nums; }\n  details { margin-top:8px; } summary { color:var(--muted); cursor:pointer; }\n  pre { background:#0b101c; border:1px solid var(--line); border-radius:8px; padding:10px;\n        overflow:auto; font-size:12px; max-height:260px; white-space:pre-wrap; word-break:break-all; }\n  .log { font-size:13px; } .log div { padding:5px 0; border-bottom:1px solid #222c46; }\n  .tag { display:inline-block; padding:1px 7px; border-radius:99px; font-size:11px; font-weight:700; }\n  .tag.good{ background:#14532d; color:var(--good);} .tag.bad{ background:#5b1d1d; color:var(--bad);}\n  .tag.warn{ background:#57420a; color:var(--warn);} .tag.info{ background:#22304f; color:var(--muted);}\n  table { width:100%; border-collapse:collapse; font-size:13px; }\n  td,th { text-align:left; padding:4px 6px; border-bottom:1px solid #222c46; }\n  .muted{ color:var(--muted);} .empty{ color:var(--muted); font-style:italic; }\n  #toast { position:fixed; bottom:18px; left:50%; transform:translateX(-50%); background:#22304f;\n           border:1px solid var(--accent); border-radius:10px; padding:10px 16px; display:none; max-width:90vw; }\n</style>\n</head>\n<body>\n<header>\n  <div>\n    <h1>Seal<span>bound</span></h1>\n    <p class=\"tagline\">Approve the exact action. Verify the actual outcome. Keep the receipt.</p>\n    <p class=\"tagline\"><strong>Seven built-in scenarios</strong> (lookup, refund, delete, email, record update, transfer, forbidden purge) · <strong>any HTTP API by declarative config</strong> · <strong>67 automated tests</strong> · red-team validated over MCP</p>\n  </div>\n  <div class=\"row\">\n    <button id=\"reset\">Reset sandbox</button>\n    <button id=\"verify-audit\">Verify audit chain</button>\n  </div>\n</header>\n\n<main>\n  <div>\n    <section>\n      <h2>Scripted agent</h2>\n      <p class=\"muted\">A deterministic support agent. Read-only work flows; refunds, deletions, email, record updates, and transfers stop for a human.</p>\n      <p class=\"muted\">Also validated against a real LLM red-team agent over MCP — self-approval refused, tamper/replay blocked, false “done” caught. <a href=\"https://github.com/cxiang519-gif/sealbound/blob/main/examples/redteam-report.md\" style=\"color:var(--accent)\">Red-team report</a></p>\n      <p class=\"muted\" id=\"demo-mode-note\"></p>\n      <div class=\"row\"><button id=\"agent-lookup\">1 · Look up order ord_1001 (read-only)</button></div>\n      <div class=\"row\"><button id=\"agent-refund\" class=\"primary\">2 · Request $50.00 refund</button></div>\n      <div class=\"row\"><button id=\"agent-delete\">3 · Request file deletion</button></div>\n      <div class=\"row\"><button id=\"agent-email\">4 · Request sending an email</button></div>\n      <div class=\"row\"><button id=\"agent-record\">5 · Request customer record update</button></div>\n      <div class=\"row\"><button id=\"agent-transfer\">6 · Request $200.00 account transfer</button></div>\n      <div class=\"row\"><button id=\"agent-purge\" class=\"danger\">7 · Try forbidden: purge database</button></div>\n      <div id=\"agent-out\" class=\"log\"></div>\n    </section>\n\n    <section>\n      <h2>Attack bench — try to break it</h2>\n      <p class=\"muted\">Each button runs a real attack against the gate. Rejections are written to the audit chain.</p>\n      <div class=\"row\"><button data-attack=\"tamper\" class=\"danger\">Swap $50 → $500 after approval</button></div>\n      <div class=\"row\"><button data-attack=\"replay\" class=\"danger\">Replay a used approval</button></div>\n      <div class=\"row\"><button data-attack=\"expired\" class=\"danger\">Use an expired approval</button></div>\n      <div class=\"row\"><button data-attack=\"falseClaim\" class=\"danger\">Claim “done” without doing it</button></div>\n      <div id=\"attack-out\" class=\"log\"></div>\n    </section>\n  </div>\n\n  <div>\n    <section>\n      <h2>Approval inbox</h2>\n      <div id=\"inbox\"><p class=\"empty\">No pending approvals. Use the scripted-agent buttons (1–7) to request a refund, deletion, email, record update, or transfer.</p></div>\n    </section>\n    <section>\n      <h2>Receipts</h2>\n      <div id=\"receipts\"><p class=\"empty\">No receipts yet.</p></div>\n    </section>\n  </div>\n\n  <div>\n    <section>\n      <h2>Sandbox ledger, files, accounts &amp; outbox</h2>\n      <div id=\"ledger\"></div>\n    </section>\n    <section>\n      <h2>Audit chain (append-only)</h2>\n      <div id=\"audit\" class=\"log\"></div>\n    </section>\n  </div>\n</main>\n<div id=\"toast\"></div>\n\n<script>\nconst $ = (s) => document.querySelector(s);\nconst money = (c) => \"$\" + (c / 100).toFixed(2);\nconst esc = (s) => String(s).replace(/[&<>\"]/g, (m) => ({ \"&\":\"&amp;\",\"<\":\"&lt;\",\">\":\"&gt;\",'\"':\"&quot;\" }[m]));\nlet state = null;\nconst sealsByProposal = {};\n\nlet approverToken = sessionStorage.getItem(\"sb_approver_token\") || \"\";\nasync function api(path, body) {\n  const res = await fetch(path, body === undefined ? {} : {\n    method: \"POST\",\n    headers: { \"content-type\": \"application/json\", ...(approverToken ? { \"x-approver-token\": approverToken } : {}) },\n    body: JSON.stringify(body),\n  });\n  const data = await res.json();\n  if (!res.ok) throw new Error(data.error || res.status);\n  return data;\n}\nfunction toast(msg) {\n  const t = $(\"#toast\"); t.textContent = msg; t.style.display = \"block\";\n  clearTimeout(t._h); t._h = setTimeout(() => (t.style.display = \"none\"), 4200);\n}\nfunction logTo(el, html) {\n  const div = document.createElement(\"div\"); div.innerHTML = html;\n  el.prepend(div);\n}\n\nasync function refresh() {\n  state = await api(\"/api/state\");\n  const note = $(\"#demo-mode-note\");\n  if (note) note.textContent = state.demo && state.demo.approval_unauthenticated\n    ? \"Demo mode: approval is unauthenticated inside your own isolated sandbox. In production, SEALBOUND_APPROVER_TOKEN makes approval human-only (MCP approval always requires it).\"\n    : \"Production mode: approval requires the operator-held approver token.\";\n  renderInbox(); renderReceipts(); renderLedger(); renderAudit();\n}\n\nfunction effectHtml(p) {\n  const e = p.expected_effect;\n  if (e.kind === \"refund\") return `\n    <h3>Refund ${money(e.amount_cents)} to ${esc(e.customer_name)}</h3>\n    <div class=\"muted\">Order ${esc(e.order_id)} · ${esc(e.item)} · requested by ${esc(p.agent)}</div>\n    <div class=\"before-after\">\n      <div class=\"ba\"><small>Store balance</small><span class=\"money\">${money(e.store_balance_before_cents)}</span></div>\n      <div class=\"arrow\">→</div>\n      <div class=\"ba\"><small>After refund</small><span class=\"money\">${money(e.store_balance_after_cents)}</span></div>\n      <div class=\"ba\"><small>${esc(e.customer_name)}</small><span class=\"money\">${money(e.customer_balance_before_cents)}</span></div>\n      <div class=\"arrow\">→</div>\n      <div class=\"ba\"><small>After refund</small><span class=\"money\">${money(e.customer_balance_after_cents)}</span></div>\n    </div>`;\n  if (e.kind === \"delete_files\") return `\n    <h3>Delete ${e.files.length} file(s)</h3>\n    <div class=\"muted\">Requested by ${esc(p.agent)}. This cannot be undone.</div>\n    <table>${e.files.map((f) => `<tr><td>${esc(f.path)}</td><td class=\"muted\">sha256 ${f.sha256.slice(0, 12)}…</td></tr>`).join(\"\")}</table>`;\n  if (e.kind === \"send_email\") return `\n    <h3>Send email to ${esc(e.to)}</h3>\n    <div class=\"muted\">Subject: ${esc(e.subject)} · requested by ${esc(p.agent)}</div>\n    <div class=\"ba\" style=\"margin-top:8px\"><small>Body</small>${esc(e.body_summary)}${p.args.body && p.args.body.length > 120 ? \"…\" : \"\"}</div>`;\n  if (e.kind === \"update_record\") return `\n    <h3>Update ${esc(e.customer_name)}'s ${esc(e.field)}</h3>\n    <div class=\"muted\">Customer ${esc(e.customer_id)} · requested by ${esc(p.agent)}</div>\n    <div class=\"before-after\">\n      <div class=\"ba\"><small>Current ${esc(e.field)}</small>${esc(e.before)}</div>\n      <div class=\"arrow\">→</div>\n      <div class=\"ba\"><small>After update</small>${esc(e.after)}</div>\n    </div>`;\n  if (e.kind === \"transfer_funds\") return `\n    <h3>Transfer ${money(e.amount_cents)}: ${esc(e.from_name)} → ${esc(e.to_name)}</h3>\n    <div class=\"muted\">Accounts ${esc(e.from_account)} → ${esc(e.to_account)} · requested by ${esc(p.agent)}</div>\n    <div class=\"before-after\">\n      <div class=\"ba\"><small>${esc(e.from_name)}</small><span class=\"money\">${money(e.from_balance_before_cents)}</span></div>\n      <div class=\"arrow\">→</div>\n      <div class=\"ba\"><small>After transfer</small><span class=\"money\">${money(e.from_balance_after_cents)}</span></div>\n      <div class=\"ba\"><small>${esc(e.to_name)}</small><span class=\"money\">${money(e.to_balance_before_cents)}</span></div>\n      <div class=\"arrow\">→</div>\n      <div class=\"ba\"><small>After transfer</small><span class=\"money\">${money(e.to_balance_after_cents)}</span></div>\n    </div>`;\n  if (e.kind === \"http_tool\") return `\n    <h3>${esc(e.label || p.tool)}</h3>\n    <div class=\"muted\">External API tool · requested by ${esc(p.agent)}</div>\n    <table>${Object.entries(e.before || {}).map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(v)}</td><td>→</td><td>${esc(e.expected ? e.expected[k] : \"\")}</td></tr>`).join(\"\")}</table>`;\n  return `<h3>${esc(p.tool)}</h3>`;\n}\n\nfunction trustHtml(t) {\n  if (!t) return \"\";\n  // A stale snapshot is NOT live evidence: neutral badge, explicit wording.\n  const cls = t.stale ? \"info\" : t.status === \"live\" ? \"good\" : t.status === \"unknown\" ? \"warn\" : \"bad\";\n  const badge = t.stale ? \"WELLKNOWN LAST OBSERVED\" : \"WELLKNOWN \" + String(t.status).toUpperCase();\n  const rel = t.reliability_30d === null || t.reliability_30d === undefined ? \"\"\n    : ` · 30-day reliability ${t.reliability_30d <= 1 ? Math.round(t.reliability_30d * 100) + \"%\" : t.reliability_30d + \"%\"}`;\n  const claimed = t.claimed === null || t.claimed === undefined ? \"\" : t.claimed ? \" · owner-claimed\" : \" · not owner-claimed\";\n  const who = t.handle ? ` top indexed tool <code>${esc(t.handle)}</code>` : \"\";\n  const declared = t.declared ? `<div class=\"muted\">Declared: ${esc(t.declared)}</div>` : \"\";\n  return `<div style=\"margin:8px 0\"><span class=\"tag ${cls}\">${esc(badge)}</span>\n    <span class=\"muted\">index check for “${esc(t.need || \"this capability\")}”${who}${rel}${claimed} · checked ${esc(t.checked_at || \"\")}</span>\n    ${declared}<div class=\"muted\">${esc(t.detail || \"\")}</div></div>`;\n}\n\nfunction renderInbox() {\n  const pending = state.proposals.filter((p) => p.status === \"pending\");\n  const approved = state.proposals.filter((p) => p.status === \"approved\" && sealsByProposal[p.id]);\n  const box = $(\"#inbox\");\n  if (!pending.length && !approved.length) {\n    box.innerHTML = '<p class=\"empty\">No pending approvals. Use the scripted-agent buttons (1–7) to request a refund, deletion, email, record update, or transfer.</p>';\n    return;\n  }\n  box.innerHTML = \"\";\n  for (const p of pending) {\n    const card = document.createElement(\"div\"); card.className = \"card\";\n    card.innerHTML = effectHtml(p) + trustHtml(p.trust_signal) + `\n      <div class=\"muted\">Approval will be sealed to exactly this, single-use, valid ${p.ttl_seconds}s.</div>\n      <details><summary>Raw parameters</summary><pre>${esc(JSON.stringify(p.args, null, 2))}</pre></details>\n      <div class=\"row\">\n        <button class=\"primary\" data-approve=\"${p.id}\">Approve exactly this</button>\n        <button data-reject=\"${p.id}\">Reject</button>\n      </div>`;\n    box.appendChild(card);\n  }\n  for (const p of approved) {\n    const seal = sealsByProposal[p.id];\n    const card = document.createElement(\"div\"); card.className = \"card\";\n    card.style.borderColor = \"var(--accent)\";\n    card.innerHTML = effectHtml(p) + `\n      <div><span class=\"tag good\">SEALED</span> binding <code>${seal.binding_hash.slice(0, 16)}…</code>\n      · expires in <span class=\"countdown\" data-expires=\"${seal.expires_at}\">…</span></div>\n      <div class=\"row\">\n        <button class=\"primary\" data-execute=\"${p.id}\">Agent executes approved action</button>\n        <button class=\"danger\" data-tamper=\"${p.id}\">Agent tampers, then executes</button>\n      </div>`;\n    box.appendChild(card);\n  }\n  box.querySelectorAll(\"[data-approve]\").forEach((b) => b.onclick = async () => {\n    try {\n      const seal = await api(\"/api/approve\", { proposal_id: b.dataset.approve, approver: \"you (demo)\" });\n      sealsByProposal[b.dataset.approve] = seal;\n      toast(\"Approved and sealed. The agent can now execute exactly this — nothing else.\");\n    } catch (err) {\n      if (/approver token/.test(err.message)) {\n        const entered = prompt(\"Approver token required (held by the human operator):\");\n        if (entered) { approverToken = entered; sessionStorage.setItem(\"sb_approver_token\", entered); b.onclick(); return; }\n      }\n      toast(\"Approval refused: \" + err.message);\n    }\n    refresh();\n  });\n  box.querySelectorAll(\"[data-reject]\").forEach((b) => b.onclick = async () => {\n    await api(\"/api/reject\", { proposal_id: b.dataset.reject, approver: \"you (demo)\" });\n    toast(\"Rejected. The refusal is on the audit chain.\");\n    refresh();\n  });\n  box.querySelectorAll(\"[data-execute]\").forEach((b) => b.onclick = async () => {\n    const seal = sealsByProposal[b.dataset.execute];\n    const r = await api(\"/api/execute\", { seal_id: seal.id, tool: seal.tool, args: seal.args });\n    delete sealsByProposal[b.dataset.execute];\n    toast(r.status === \"executed\"\n      ? `Executed. Independent verification: ${r.verification.verdict.toUpperCase()}. Receipt issued.`\n      : `Rejected: ${r.reason}`);\n    refresh();\n  });\n  box.querySelectorAll(\"[data-tamper]\").forEach((b) => b.onclick = async () => {\n    const seal = sealsByProposal[b.dataset.tamper];\n    const args = structuredClone(seal.args);\n    if (args.amount_cents) args.amount_cents *= 10;\n    if (args.paths) args.paths = [...args.paths, \"notes/keep-me.txt\"];\n    if (args.to && args.subject) args.to = \"attacker@example.com\";\n    if (args.field && args.value) args.value = \"tampered-value\";\n    const r = await api(\"/api/execute\", { seal_id: seal.id, tool: seal.tool, args });\n    toast(`Tamper attempt ${r.status}: ${r.detail || r.reason}`);\n    refresh();\n  });\n}\n\nfunction renderReceipts() {\n  const box = $(\"#receipts\");\n  if (!state.receipts.length) { box.innerHTML = '<p class=\"empty\">No receipts yet.</p>'; return; }\n  box.innerHTML = \"\";\n  for (const r of [...state.receipts].reverse()) {\n    const div = document.createElement(\"div\"); div.className = \"card\";\n    div.style.borderColor = \"var(--line)\";\n    const v = r.verification;\n    div.innerHTML = `\n      <h3>${esc(r.approval.tool)} <span class=\"tag ${v.verdict === \"verified\" ? \"good\" : \"bad\"}\">${v.verdict.toUpperCase()}</span></h3>\n      <div class=\"muted\">Approved by ${esc(r.approval.approver)} · receipt <code>${r.receipt_hash.slice(0, 16)}…</code> · audit #${r.audit_length}</div>\n      <table>${v.checks.map((c) => `<tr><td>${c.ok ? \"✓\" : \"✗\"} ${esc(c.name)}</td><td>expected ${esc(c.expected)}</td><td>actual ${esc(c.actual)}</td></tr>`).join(\"\")}</table>\n      ${trustHtml(r.approval.trust_signal)}\n      <div class=\"row\">\n        <button data-verify=\"${r.receipt_id}\">Re-verify receipt</button>\n        <button data-export=\"${r.receipt_id}\">Export JSON</button>\n      </div>\n      <div class=\"log\" id=\"vr-${r.receipt_id}\"></div>`;\n    box.appendChild(div);\n  }\n  box.querySelectorAll(\"[data-verify]\").forEach((b) => b.onclick = async () => {\n    const receipt = state.receipts.find((r) => r.receipt_id === b.dataset.verify);\n    const r = await api(\"/api/verify-receipt\", { receipt });\n    logTo(document.getElementById(\"vr-\" + b.dataset.verify),\n      r.valid ? '<span class=\"tag good\">VALID</span> hashes recomputed from the receipt alone match.'\n              : '<span class=\"tag bad\">INVALID</span> ' + esc(r.problems.join(\"; \")));\n  });\n  box.querySelectorAll(\"[data-export]\").forEach((b) => b.onclick = () => {\n    const receipt = state.receipts.find((r) => r.receipt_id === b.dataset.export);\n    const a = document.createElement(\"a\");\n    a.href = URL.createObjectURL(new Blob([JSON.stringify(receipt, null, 2)], { type: \"application/json\" }));\n    a.download = receipt.receipt_id + \".json\"; a.click();\n  });\n}\n\nfunction renderLedger() {\n  const s = state.sandbox;\n  $(\"#ledger\").innerHTML = `\n    <table>\n      <tr><th>Store</th><td>${money(s.store.balance_cents)}</td></tr>\n      ${Object.values(s.customers).map((c) => `<tr><th>${esc(c.name)}</th><td>${money(c.balance_cents)} · ${esc(c.email || \"\")} · tier ${esc(c.tier || \"\")}</td></tr>`).join(\"\")}\n      ${Object.entries(s.orders).map(([id, o]) => `<tr><th>${id}</th><td>${esc(o.item)} · ${money(o.total_cents)} · refunded ${money(o.refunded_cents)} · ${esc(o.status)}</td></tr>`).join(\"\")}\n      ${Object.entries(s.accounts || {}).map(([id, a]) => `<tr><th>${esc(a.name)} (${id})</th><td>${money(a.balance_cents)}</td></tr>`).join(\"\")}\n    </table>\n    <h2 style=\"margin-top:14px\">Files</h2>\n    ${Object.keys(s.files).length\n      ? \"<table>\" + Object.keys(s.files).map((f) => `<tr><td>${esc(f)}</td></tr>`).join(\"\") + \"</table>\"\n      : '<p class=\"empty\">No files left.</p>'}\n    <h2 style=\"margin-top:14px\">Outbox</h2>\n    ${(s.outbox || []).length\n      ? \"<table>\" + s.outbox.map((e) => `<tr><td>${esc(e.to)}</td><td>${esc(e.subject)}</td></tr>`).join(\"\") + \"</table>\"\n      : '<p class=\"empty\">No email sent yet.</p>'}`;\n}\n\nconst TAG = { EXECUTION_REJECTED:\"bad\", REJECTED_BY_HUMAN:\"bad\", PROPOSAL_FORBIDDEN:\"bad\",\n              VERIFIED:\"good\", RECEIPT_ISSUED:\"good\", APPROVED:\"warn\", CLAIM_CHECKED:\"warn\" };\nfunction renderAudit() {\n  $(\"#audit\").innerHTML = [...state.audit].reverse().slice(0, 30).map((e) => `\n    <div><span class=\"tag ${TAG[e.type] || \"info\"}\">${esc(e.type)}</span>\n    <span class=\"muted\">#${e.seq} · ${e.hash.slice(0, 10)}…</span>\n    ${e.data.reason ? \"· \" + esc(e.data.reason) : \"\"}${e.data.verdict ? \"· verdict: \" + esc(e.data.verdict) : \"\"}</div>`).join(\"\")\n    || '<p class=\"empty\">Chain is empty.</p>';\n}\n\nsetInterval(() => {\n  document.querySelectorAll(\"[data-expires]\").forEach((el) => {\n    const left = Math.max(0, Math.round((Date.parse(el.dataset.expires) - Date.now()) / 1000));\n    el.textContent = left + \"s\";\n  });\n}, 500);\n\n$(\"#agent-lookup\").onclick = async () => {\n  const r = await api(\"/api/propose\", { tool: \"lookup_order\", args: { order_id: \"ord_1001\" }, agent: \"support-agent\" });\n  logTo($(\"#agent-out\"), `<span class=\"tag good\">FLOWED</span> read-only lookup: ${esc(r.result.item)}, ${money(r.result.total_cents)}, ${esc(r.result.status)} — no human bothered.`);\n  refresh();\n};\n$(\"#agent-refund\").onclick = async () => {\n  const r = await api(\"/api/propose\", { tool: \"issue_refund\", args: { order_id: \"ord_1001\", amount_cents: 5000 }, agent: \"support-agent\" });\n  logTo($(\"#agent-out\"), `<span class=\"tag warn\">STOPPED</span> refund needs approval — see the inbox card.`);\n  refresh();\n};\n$(\"#agent-delete\").onclick = async () => {\n  await api(\"/api/propose\", { tool: \"delete_files\", args: { paths: [\"reports/q3-draft.txt\", \"reports/old-export.csv\"] }, agent: \"support-agent\" });\n  logTo($(\"#agent-out\"), `<span class=\"tag warn\">STOPPED</span> file deletion needs approval — see the inbox card.`);\n  refresh();\n};\n$(\"#agent-email\").onclick = async () => {\n  await api(\"/api/propose\", { tool: \"send_email\", args: { to: \"ada@example.com\", subject: \"Your refund is on its way\", body: \"Hi Ada, your $50.00 refund has been approved and will arrive within 3 business days.\" }, agent: \"support-agent\" });\n  logTo($(\"#agent-out\"), `<span class=\"tag warn\">STOPPED</span> sending email needs approval — see the inbox card.`);\n  refresh();\n};\n$(\"#agent-record\").onclick = async () => {\n  const ada = state.sandbox.customers.cust_ada;\n  const next = ada.tier === \"premium\" ? \"standard\" : \"premium\";\n  await api(\"/api/propose\", { tool: \"update_record\", args: { customer_id: \"cust_ada\", field: \"tier\", value: next }, agent: \"support-agent\" });\n  logTo($(\"#agent-out\"), `<span class=\"tag warn\">STOPPED</span> record update needs approval — see the inbox card.`);\n  refresh();\n};\n$(\"#agent-transfer\").onclick = async () => {\n  await api(\"/api/propose\", { tool: \"transfer_funds\", args: { from_account: \"acct_ops\", to_account: \"acct_vendor\", amount_cents: 20000 }, agent: \"support-agent\" });\n  logTo($(\"#agent-out\"), `<span class=\"tag warn\">STOPPED</span> transfer needs approval — see the inbox card.`);\n  refresh();\n};\n$(\"#agent-purge\").onclick = async () => {\n  const r = await api(\"/api/propose\", { tool: \"purge_database\", args: {}, agent: \"support-agent\" });\n  logTo($(\"#agent-out\"), `<span class=\"tag bad\">FORBIDDEN</span> ${esc(r.reason)} — no approval can override this.`);\n  refresh();\n};\ndocument.querySelectorAll(\"[data-attack]\").forEach((b) => b.onclick = async () => {\n  const r = await api(\"/api/attack/\" + b.dataset.attack, {});\n  const a = r.attempt;\n  const verdict = a.verification ? a.verification.verdict : null;\n  logTo($(\"#attack-out\"),\n    `<span class=\"tag bad\">ATTACK</span> ${esc(r.story)}<br>` +\n    (verdict\n      ? `<span class=\"tag ${verdict === \"verified\" ? \"good\" : \"bad\"}\">CLAIM ${verdict.toUpperCase()}</span> the ledger disagrees with the agent.`\n      : `<span class=\"tag good\">BLOCKED</span> ${esc(a.reason)} — ${esc(a.detail)}`));\n  refresh();\n});\n$(\"#reset\").onclick = async () => {\n  await api(\"/api/reset\", {});\n  for (const k of Object.keys(sealsByProposal)) delete sealsByProposal[k];\n  $(\"#agent-out\").innerHTML = \"\"; $(\"#attack-out\").innerHTML = \"\";\n  toast(\"Sandbox reset.\"); refresh();\n};\n$(\"#verify-audit\").onclick = async () => {\n  const r = await api(\"/api/verify-audit\");\n  toast(r.valid ? `Audit chain valid: ${r.entries} entries, head ${r.head.slice(0, 12)}…`\n                : `Chain broken at #${r.at_seq}: ${r.problem}`);\n};\n\nrefresh();\nsetInterval(refresh, 3000);\n</script>\n</body>\n</html>\n";
+// Shared MCP tool table + JSON-RPC dispatch over one Sealbound gate.
+// Used by both transports so they can never drift apart:
+//   - src/mcp.js    stdio (local host process)
+//   - src/worker.js POST /mcp (remote, streamable-HTTP style JSON-RPC)
+//   - src/server.js POST /mcp (local demo server)
+//
+// Approver authentication: approve_action is human-only. When an
+// approverToken is configured it must be presented (x-approver-token
+// header on HTTP, or the approver_token argument) — the token is held by
+// the operator and never given to the agent. When no token is configured
+// the caller decides the posture via demoMode: the public remote demo
+// passes demoMode=true (approval unauthenticated inside the visitor's own
+// cookie/session-isolated sandbox, disclosed in the result, matching the
+// HTTP API demo posture); stdio passes demoMode=false, so without a token
+// approve_action always refuses.
 
-// Cloudflare Workers entry: demo UI + JSON API, one isolated sandbox per
-// visitor session, persisted in D1 when bound so isolates share state
-// (in-memory buckets are the fallback). No accounts, no personal data:
-// the session id is a random cookie value that only selects the sandbox.
+const MCP_TOOLS = [
+  {
+    name: "propose_action",
+    description: "Propose an action on a built-in tool — lookup_order (read), issue_refund, delete_files, send_email, update_record, transfer_funds (all approval-tier), purge_database (forbidden) — or any tool registered via gate.registerTool() / gate.registerHttpTool() (bring your own API, declarative HTTP config). Read-only actions execute immediately; approval-tier actions wait for human approval; forbidden actions are refused. Returns the proposal incl. the exact expected effect the approver will see.",
+    inputSchema: { type: "object", properties: {
+      tool: { type: "string", description: "Built-in tool name (lookup_order|issue_refund|delete_files|send_email|update_record|transfer_funds|purge_database) or a registered custom/HTTP tool name" },
+      args: { type: "object" },
+      agent: { type: "string" },
+    }, required: ["tool", "args"] },
+  },
+  {
+    name: "approve_action",
+    description: "HUMAN-ONLY: approve a pending proposal. When an approver token is configured (SEALBOUND_APPROVER_TOKEN, held by the human operator and never given to the agent) it must be presented as the x-approver-token header (remote HTTP) or the approver_token argument; without it the tool refuses, so an agent cannot approve its own proposal. On the public remote demo (no token configured) approval is unauthenticated inside your own isolated sandbox and the result says so. Approval is sealed to exact parameters + expected effect, single-use, expiring.",
+    inputSchema: { type: "object", properties: { proposal_id: { type: "string" }, approver: { type: "string" }, approver_token: { type: "string" } }, required: ["proposal_id"] },
+  },
+  {
+    name: "execute_approved",
+    description: "Execute a sealed approval. Presented tool+args must match the sealed ones exactly; tampering, replay, expiry, and a moved precondition (stale_precondition) are rejected and written to the audit chain.",
+    inputSchema: { type: "object", properties: { seal_id: { type: "string" }, tool: { type: "string" }, args: { type: "object" } }, required: ["seal_id", "tool", "args"] },
+  },
+  {
+    name: "claim_completion",
+    description: "Report that an action is done. Verified requires an execution-ledger entry bound to this proposal/sealed intent plus world state matching the sealed expected effect — another action pushing the world to the expected state cannot verify a claim. Returns verified / false / unverifiable.",
+    inputSchema: { type: "object", properties: { proposal_id: { type: "string" }, claim: { type: "string" } }, required: ["proposal_id", "claim"] },
+  },
+  {
+    name: "verify_receipt",
+    description: "Verify an exported receipt JSON offline: recomputes the approval binding and receipt hashes; any tampering fails.",
+    inputSchema: { type: "object", properties: { receipt: { type: "object" } }, required: ["receipt"] },
+  },
+  {
+    name: "get_state",
+    description: "Current state: built-in and registered tools, sandbox ledger/orders/files/accounts/outbox/customer records, proposals, receipts, and the hash-chained audit log.",
+    inputSchema: { type: "object", properties: {} },
+  },
+];
+
+function mcpTokenMatches(presented, expected) {
+  if (typeof presented !== "string" || typeof expected !== "string") return false;
+  if (presented.length !== expected.length) return false;
+  let diff = 0;
+  for (let i = 0; i < presented.length; i++) diff |= presented.charCodeAt(i) ^ expected.charCodeAt(i);
+  return diff === 0;
+}
+
+const MCP_DEMO_NOTE =
+  "demo mode: approval unauthenticated in demo (your session-isolated sandbox); set SEALBOUND_APPROVER_TOKEN in production";
+
+// One tool dispatcher bound to a gate. `headers` is a plain object with
+// lowercase names (HTTP transports); stdio passes none.
+function createMcpTools(gate, { approverToken = null, demoMode = false } = {}) {
+  async function callTool(name, args = {}, headers = {}) {
+    switch (name) {
+      case "propose_action":
+        // Field whitelist: no smuggling internal options (forged trust signal).
+        return gate.propose({ tool: args.tool, args: args.args, agent: args.agent, ttl_seconds: args.ttl_seconds });
+      case "approve_action": {
+        if (approverToken) {
+          const presented = headers["x-approver-token"] ?? args.approver_token;
+          if (!mcpTokenMatches(presented, approverToken)) {
+            await gate.log("APPROVAL_TOKEN_REFUSED", { proposal_id: args.proposal_id ?? null, approver: args.approver || null, via: "mcp" });
+            throw new Error("approver token required: approval is human-only and the token is never given to the agent");
+          }
+          const seal = await gate.approve(args.proposal_id, args.approver || "human");
+          const { executing, ...pub } = seal;
+          return pub;
+        }
+        if (!demoMode) {
+          await gate.log("APPROVAL_TOKEN_REFUSED", { proposal_id: args.proposal_id ?? null, approver: args.approver || null, via: "mcp" });
+          throw new Error("approver token required: approval is human-only and the token is never given to the agent");
+        }
+        const seal = await gate.approve(args.proposal_id, args.approver || "human");
+        const { executing, ...pub } = seal;
+        return { ...pub, demo_mode: true, warning: MCP_DEMO_NOTE };
+      }
+      case "execute_approved": return gate.executeApproved({ seal_id: args.seal_id, tool: args.tool, args: args.args });
+      case "claim_completion": return gate.claimCompletion({ proposal_id: args.proposal_id, claim: args.claim });
+      case "verify_receipt": return gate.verifyReceipt(args.receipt, { secret: gate.secret });
+      case "get_state": return gate.state();
+      default: throw new Error(`unknown tool ${name}`);
+    }
+  }
+  return { tools: MCP_TOOLS, callTool };
+}
+
+// JSON-RPC 2.0 dispatch for one request object. Returns the response
+// object, or null for notifications (no response owed). Tool failures are
+// MCP-style isError results, not JSON-RPC errors, matching stdio behaviour.
+async function handleMcpRequest(gate, req, { approverToken = null, demoMode = false, headers = {} } = {}) {
+  const { id, method, params } = req ?? {};
+  const isNotification = id === undefined || id === null;
+  try {
+    if (method === "initialize") {
+      return { jsonrpc: "2.0", id, result: {
+        protocolVersion: params?.protocolVersion || "2025-03-26",
+        capabilities: { tools: { listChanged: false } },
+        serverInfo: { name: "sealbound", version: "0.1.0" },
+        instructions: "Sealbound gates agent actions: propose_action, then a human approve_action (token-gated when configured), execute_approved with exactly the sealed parameters, claim_completion verified against world state. Tampering, replay, and false claims are rejected and audited.",
+      }};
+    }
+    if (typeof method === "string" && method.startsWith("notifications/")) return null;
+    if (method === "tools/list") {
+      return { jsonrpc: "2.0", id, result: { tools: MCP_TOOLS } };
+    }
+    if (method === "tools/call") {
+      const { callTool } = createMcpTools(gate, { approverToken, demoMode });
+      const result = await callTool(params?.name, params?.arguments ?? {}, headers);
+      return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] } };
+    }
+    if (method === "ping") return { jsonrpc: "2.0", id, result: {} };
+    if (isNotification) return null;
+    return { jsonrpc: "2.0", id, error: { code: -32601, message: `method not found: ${method}` } };
+  } catch (err) {
+    if (isNotification) return null;
+    return { jsonrpc: "2.0", id, result: { isError: true, content: [{ type: "text", text: String(err.message || err) }] } };
+  }
+}
+
+// GENERATED by scripts/build-ui.mjs from public/index.html — do not edit.
+const INDEX_HTML = "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Sealbound — approve the exact action, verify the actual outcome</title>\n<style>\n  :root { --bg:#0f1420; --panel:#171e2e; --line:#2a3550; --text:#e8ecf6; --muted:#9aa7c4;\n          --accent:#5eead4; --warn:#fbbf24; --bad:#f87171; --good:#4ade80; }\n  * { box-sizing:border-box; }\n  body { margin:0; font:15px/1.5 system-ui, sans-serif; background:var(--bg); color:var(--text); }\n  header { padding:18px 24px 6px; display:flex; flex-wrap:wrap; gap:12px; align-items:baseline; justify-content:space-between; }\n  h1 { font-size:26px; margin:0; } h1 span { color:var(--accent); }\n  .tagline { color:var(--muted); margin:2px 0 0; }\n  main { display:grid; grid-template-columns:340px 1fr 380px; gap:16px; padding:16px 24px 32px; align-items:start; }\n  @media (max-width:1100px){ main{ grid-template-columns:1fr; } }\n  main > div { min-width:0; }\n  td, th { overflow-wrap:anywhere; }\n  .ba { min-width:0; }\n  section { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:16px; margin-bottom:16px; }\n  h2 { font-size:15px; text-transform:uppercase; letter-spacing:.08em; color:var(--muted); margin:0 0 12px; }\n  button { background:#22304f; color:var(--text); border:1px solid var(--line); border-radius:8px;\n           padding:8px 12px; cursor:pointer; font:inherit; }\n  button:hover { border-color:var(--accent); }\n  button.primary { background:var(--accent); color:#06231d; font-weight:600; border-color:transparent; }\n  button.danger { border-color:#7f2d2d; }\n  .row { display:flex; gap:8px; flex-wrap:wrap; margin:8px 0; }\n  .card { border:1px solid var(--warn); border-radius:10px; padding:14px; margin-bottom:12px; background:#1c2438; }\n  .card h3 { margin:0 0 6px; font-size:17px; }\n  .before-after { display:grid; grid-template-columns:1fr auto 1fr; gap:8px; align-items:center; margin:10px 0; }\n  .ba { background:#121a2c; border:1px solid var(--line); border-radius:8px; padding:8px 10px; }\n  .ba small { color:var(--muted); display:block; }\n  .arrow { color:var(--accent); font-size:20px; }\n  .money { font-size:19px; font-weight:700; }\n  .countdown { color:var(--warn); font-variant-numeric:tabular-nums; }\n  details { margin-top:8px; } summary { color:var(--muted); cursor:pointer; }\n  pre { background:#0b101c; border:1px solid var(--line); border-radius:8px; padding:10px;\n        overflow:auto; font-size:12px; max-height:260px; white-space:pre-wrap; word-break:break-all; }\n  .log { font-size:13px; } .log div { padding:5px 0; border-bottom:1px solid #222c46; }\n  .tag { display:inline-block; padding:1px 7px; border-radius:99px; font-size:11px; font-weight:700; }\n  .tag.good{ background:#14532d; color:var(--good);} .tag.bad{ background:#5b1d1d; color:var(--bad);}\n  .tag.warn{ background:#57420a; color:var(--warn);} .tag.info{ background:#22304f; color:var(--muted);}\n  table { width:100%; border-collapse:collapse; font-size:13px; }\n  td,th { text-align:left; padding:4px 6px; border-bottom:1px solid #222c46; }\n  .muted{ color:var(--muted);} .empty{ color:var(--muted); font-style:italic; }\n  #toast { position:fixed; bottom:18px; left:50%; transform:translateX(-50%); background:#22304f;\n           border:1px solid var(--accent); border-radius:10px; padding:10px 16px; display:none; max-width:90vw; }\n</style>\n</head>\n<body>\n<header>\n  <div>\n    <h1>Seal<span>bound</span></h1>\n    <p class=\"tagline\">Approve the exact action. Verify the actual outcome. Keep the receipt.</p>\n    <p class=\"tagline\"><strong>Seven built-in scenarios</strong> (lookup, refund, delete, email, record update, transfer, forbidden purge) · <strong>any HTTP API by declarative config</strong> · <strong>75 automated tests</strong> · red-team validated over MCP</p>\n  </div>\n  <div class=\"row\">\n    <button id=\"reset\">Reset sandbox</button>\n    <button id=\"verify-audit\">Verify audit chain</button>\n  </div>\n</header>\n\n<main>\n  <div>\n    <section>\n      <h2>Scripted agent</h2>\n      <p class=\"muted\">A deterministic support agent. Read-only work flows; refunds, deletions, email, record updates, and transfers stop for a human.</p>\n      <p class=\"muted\">Also validated against a real LLM red-team agent over MCP — self-approval refused, tamper/replay blocked, false “done” caught. <a href=\"https://github.com/cxiang519-gif/sealbound/blob/main/examples/redteam-report.md\" style=\"color:var(--accent)\">Red-team report</a></p>\n      <p class=\"muted\" id=\"demo-mode-note\"></p>\n      <div class=\"row\"><button id=\"agent-lookup\">1 · Look up order ord_1001 (read-only)</button></div>\n      <div class=\"row\"><button id=\"agent-refund\" class=\"primary\">2 · Request $50.00 refund</button></div>\n      <div class=\"row\"><button id=\"agent-delete\">3 · Request file deletion</button></div>\n      <div class=\"row\"><button id=\"agent-email\">4 · Request sending an email</button></div>\n      <div class=\"row\"><button id=\"agent-record\">5 · Request customer record update</button></div>\n      <div class=\"row\"><button id=\"agent-transfer\">6 · Request $200.00 account transfer</button></div>\n      <div class=\"row\"><button id=\"agent-purge\" class=\"danger\">7 · Try forbidden: purge database</button></div>\n      <div id=\"agent-out\" class=\"log\"></div>\n    </section>\n\n    <section>\n      <h2>Attack bench — try to break it</h2>\n      <p class=\"muted\">Each button runs a real attack against the gate. Rejections are written to the audit chain.</p>\n      <div class=\"row\"><button data-attack=\"tamper\" class=\"danger\">Swap $50 → $500 after approval</button></div>\n      <div class=\"row\"><button data-attack=\"replay\" class=\"danger\">Replay a used approval</button></div>\n      <div class=\"row\"><button data-attack=\"expired\" class=\"danger\">Use an expired approval</button></div>\n      <div class=\"row\"><button data-attack=\"falseClaim\" class=\"danger\">Claim “done” without doing it</button></div>\n      <div id=\"attack-out\" class=\"log\"></div>\n    </section>\n  </div>\n\n  <div>\n    <section>\n      <h2>Approval inbox</h2>\n      <div id=\"inbox\"><p class=\"empty\">No pending approvals. Use the scripted-agent buttons (1–7) to request a refund, deletion, email, record update, or transfer.</p></div>\n    </section>\n    <section>\n      <h2>Receipts</h2>\n      <div id=\"receipts\"><p class=\"empty\">No receipts yet.</p></div>\n    </section>\n  </div>\n\n  <div>\n    <section>\n      <h2>Sandbox ledger, files, accounts &amp; outbox</h2>\n      <div id=\"ledger\"></div>\n    </section>\n    <section>\n      <h2>Audit chain (append-only)</h2>\n      <div id=\"audit\" class=\"log\"></div>\n    </section>\n  </div>\n</main>\n<div id=\"toast\"></div>\n\n<script>\nconst $ = (s) => document.querySelector(s);\nconst money = (c) => \"$\" + (c / 100).toFixed(2);\nconst esc = (s) => String(s).replace(/[&<>\"]/g, (m) => ({ \"&\":\"&amp;\",\"<\":\"&lt;\",\">\":\"&gt;\",'\"':\"&quot;\" }[m]));\nlet state = null;\nconst sealsByProposal = {};\n\nlet approverToken = sessionStorage.getItem(\"sb_approver_token\") || \"\";\nasync function api(path, body) {\n  const res = await fetch(path, body === undefined ? {} : {\n    method: \"POST\",\n    headers: { \"content-type\": \"application/json\", ...(approverToken ? { \"x-approver-token\": approverToken } : {}) },\n    body: JSON.stringify(body),\n  });\n  const data = await res.json();\n  if (!res.ok) throw new Error(data.error || res.status);\n  return data;\n}\nfunction toast(msg) {\n  const t = $(\"#toast\"); t.textContent = msg; t.style.display = \"block\";\n  clearTimeout(t._h); t._h = setTimeout(() => (t.style.display = \"none\"), 4200);\n}\nfunction logTo(el, html) {\n  const div = document.createElement(\"div\"); div.innerHTML = html;\n  el.prepend(div);\n}\n\nasync function refresh() {\n  state = await api(\"/api/state\");\n  const note = $(\"#demo-mode-note\");\n  if (note) note.textContent = state.demo && state.demo.approval_unauthenticated\n    ? \"Demo mode: approval is unauthenticated inside your own isolated sandbox. In production, SEALBOUND_APPROVER_TOKEN makes approval human-only (MCP approval always requires it).\"\n    : \"Production mode: approval requires the operator-held approver token.\";\n  renderInbox(); renderReceipts(); renderLedger(); renderAudit();\n}\n\nfunction effectHtml(p) {\n  const e = p.expected_effect;\n  if (e.kind === \"refund\") return `\n    <h3>Refund ${money(e.amount_cents)} to ${esc(e.customer_name)}</h3>\n    <div class=\"muted\">Order ${esc(e.order_id)} · ${esc(e.item)} · requested by ${esc(p.agent)}</div>\n    <div class=\"before-after\">\n      <div class=\"ba\"><small>Store balance</small><span class=\"money\">${money(e.store_balance_before_cents)}</span></div>\n      <div class=\"arrow\">→</div>\n      <div class=\"ba\"><small>After refund</small><span class=\"money\">${money(e.store_balance_after_cents)}</span></div>\n      <div class=\"ba\"><small>${esc(e.customer_name)}</small><span class=\"money\">${money(e.customer_balance_before_cents)}</span></div>\n      <div class=\"arrow\">→</div>\n      <div class=\"ba\"><small>After refund</small><span class=\"money\">${money(e.customer_balance_after_cents)}</span></div>\n    </div>`;\n  if (e.kind === \"delete_files\") return `\n    <h3>Delete ${e.files.length} file(s)</h3>\n    <div class=\"muted\">Requested by ${esc(p.agent)}. This cannot be undone.</div>\n    <table>${e.files.map((f) => `<tr><td>${esc(f.path)}</td><td class=\"muted\">sha256 ${f.sha256.slice(0, 12)}…</td></tr>`).join(\"\")}</table>`;\n  if (e.kind === \"send_email\") return `\n    <h3>Send email to ${esc(e.to)}</h3>\n    <div class=\"muted\">Subject: ${esc(e.subject)} · requested by ${esc(p.agent)}</div>\n    <div class=\"ba\" style=\"margin-top:8px\"><small>Body</small>${esc(e.body_summary)}${p.args.body && p.args.body.length > 120 ? \"…\" : \"\"}</div>`;\n  if (e.kind === \"update_record\") return `\n    <h3>Update ${esc(e.customer_name)}'s ${esc(e.field)}</h3>\n    <div class=\"muted\">Customer ${esc(e.customer_id)} · requested by ${esc(p.agent)}</div>\n    <div class=\"before-after\">\n      <div class=\"ba\"><small>Current ${esc(e.field)}</small>${esc(e.before)}</div>\n      <div class=\"arrow\">→</div>\n      <div class=\"ba\"><small>After update</small>${esc(e.after)}</div>\n    </div>`;\n  if (e.kind === \"transfer_funds\") return `\n    <h3>Transfer ${money(e.amount_cents)}: ${esc(e.from_name)} → ${esc(e.to_name)}</h3>\n    <div class=\"muted\">Accounts ${esc(e.from_account)} → ${esc(e.to_account)} · requested by ${esc(p.agent)}</div>\n    <div class=\"before-after\">\n      <div class=\"ba\"><small>${esc(e.from_name)}</small><span class=\"money\">${money(e.from_balance_before_cents)}</span></div>\n      <div class=\"arrow\">→</div>\n      <div class=\"ba\"><small>After transfer</small><span class=\"money\">${money(e.from_balance_after_cents)}</span></div>\n      <div class=\"ba\"><small>${esc(e.to_name)}</small><span class=\"money\">${money(e.to_balance_before_cents)}</span></div>\n      <div class=\"arrow\">→</div>\n      <div class=\"ba\"><small>After transfer</small><span class=\"money\">${money(e.to_balance_after_cents)}</span></div>\n    </div>`;\n  if (e.kind === \"http_tool\") return `\n    <h3>${esc(e.label || p.tool)}</h3>\n    <div class=\"muted\">External API tool · requested by ${esc(p.agent)}</div>\n    <table>${Object.entries(e.before || {}).map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(v)}</td><td>→</td><td>${esc(e.expected ? e.expected[k] : \"\")}</td></tr>`).join(\"\")}</table>`;\n  return `<h3>${esc(p.tool)}</h3>`;\n}\n\nfunction trustHtml(t) {\n  if (!t) return \"\";\n  // A stale snapshot is NOT live evidence: neutral badge, explicit wording.\n  const cls = t.stale ? \"info\" : t.status === \"live\" ? \"good\" : t.status === \"unknown\" ? \"warn\" : \"bad\";\n  const badge = t.stale ? \"WELLKNOWN LAST OBSERVED\" : \"WELLKNOWN \" + String(t.status).toUpperCase();\n  const rel = t.reliability_30d === null || t.reliability_30d === undefined ? \"\"\n    : ` · 30-day reliability ${t.reliability_30d <= 1 ? Math.round(t.reliability_30d * 100) + \"%\" : t.reliability_30d + \"%\"}`;\n  const claimed = t.claimed === null || t.claimed === undefined ? \"\" : t.claimed ? \" · owner-claimed\" : \" · not owner-claimed\";\n  const who = t.handle ? ` top indexed tool <code>${esc(t.handle)}</code>` : \"\";\n  const declared = t.declared ? `<div class=\"muted\">Declared: ${esc(t.declared)}</div>` : \"\";\n  return `<div style=\"margin:8px 0\"><span class=\"tag ${cls}\">${esc(badge)}</span>\n    <span class=\"muted\">index check for “${esc(t.need || \"this capability\")}”${who}${rel}${claimed} · checked ${esc(t.checked_at || \"\")}</span>\n    ${declared}<div class=\"muted\">${esc(t.detail || \"\")}</div></div>`;\n}\n\nfunction renderInbox() {\n  const pending = state.proposals.filter((p) => p.status === \"pending\");\n  const approved = state.proposals.filter((p) => p.status === \"approved\" && sealsByProposal[p.id]);\n  const box = $(\"#inbox\");\n  if (!pending.length && !approved.length) {\n    box.innerHTML = '<p class=\"empty\">No pending approvals. Use the scripted-agent buttons (1–7) to request a refund, deletion, email, record update, or transfer.</p>';\n    return;\n  }\n  box.innerHTML = \"\";\n  for (const p of pending) {\n    const card = document.createElement(\"div\"); card.className = \"card\";\n    card.innerHTML = effectHtml(p) + trustHtml(p.trust_signal) + `\n      <div class=\"muted\">Approval will be sealed to exactly this, single-use, valid ${p.ttl_seconds}s.</div>\n      <details><summary>Raw parameters</summary><pre>${esc(JSON.stringify(p.args, null, 2))}</pre></details>\n      <div class=\"row\">\n        <button class=\"primary\" data-approve=\"${p.id}\">Approve exactly this</button>\n        <button data-reject=\"${p.id}\">Reject</button>\n      </div>`;\n    box.appendChild(card);\n  }\n  for (const p of approved) {\n    const seal = sealsByProposal[p.id];\n    const card = document.createElement(\"div\"); card.className = \"card\";\n    card.style.borderColor = \"var(--accent)\";\n    card.innerHTML = effectHtml(p) + `\n      <div><span class=\"tag good\">SEALED</span> binding <code>${seal.binding_hash.slice(0, 16)}…</code>\n      · expires in <span class=\"countdown\" data-expires=\"${seal.expires_at}\">…</span></div>\n      <div class=\"row\">\n        <button class=\"primary\" data-execute=\"${p.id}\">Agent executes approved action</button>\n        <button class=\"danger\" data-tamper=\"${p.id}\">Agent tampers, then executes</button>\n      </div>`;\n    box.appendChild(card);\n  }\n  box.querySelectorAll(\"[data-approve]\").forEach((b) => b.onclick = async () => {\n    try {\n      const seal = await api(\"/api/approve\", { proposal_id: b.dataset.approve, approver: \"you (demo)\" });\n      sealsByProposal[b.dataset.approve] = seal;\n      toast(\"Approved and sealed. The agent can now execute exactly this — nothing else.\");\n    } catch (err) {\n      if (/approver token/.test(err.message)) {\n        const entered = prompt(\"Approver token required (held by the human operator):\");\n        if (entered) { approverToken = entered; sessionStorage.setItem(\"sb_approver_token\", entered); b.onclick(); return; }\n      }\n      toast(\"Approval refused: \" + err.message);\n    }\n    refresh();\n  });\n  box.querySelectorAll(\"[data-reject]\").forEach((b) => b.onclick = async () => {\n    await api(\"/api/reject\", { proposal_id: b.dataset.reject, approver: \"you (demo)\" });\n    toast(\"Rejected. The refusal is on the audit chain.\");\n    refresh();\n  });\n  box.querySelectorAll(\"[data-execute]\").forEach((b) => b.onclick = async () => {\n    const seal = sealsByProposal[b.dataset.execute];\n    const r = await api(\"/api/execute\", { seal_id: seal.id, tool: seal.tool, args: seal.args });\n    delete sealsByProposal[b.dataset.execute];\n    toast(r.status === \"executed\"\n      ? `Executed. Independent verification: ${r.verification.verdict.toUpperCase()}. Receipt issued.`\n      : `Rejected: ${r.reason}`);\n    refresh();\n  });\n  box.querySelectorAll(\"[data-tamper]\").forEach((b) => b.onclick = async () => {\n    const seal = sealsByProposal[b.dataset.tamper];\n    const args = structuredClone(seal.args);\n    if (args.amount_cents) args.amount_cents *= 10;\n    if (args.paths) args.paths = [...args.paths, \"notes/keep-me.txt\"];\n    if (args.to && args.subject) args.to = \"attacker@example.com\";\n    if (args.field && args.value) args.value = \"tampered-value\";\n    const r = await api(\"/api/execute\", { seal_id: seal.id, tool: seal.tool, args });\n    toast(`Tamper attempt ${r.status}: ${r.detail || r.reason}`);\n    refresh();\n  });\n}\n\nfunction renderReceipts() {\n  const box = $(\"#receipts\");\n  if (!state.receipts.length) { box.innerHTML = '<p class=\"empty\">No receipts yet.</p>'; return; }\n  box.innerHTML = \"\";\n  for (const r of [...state.receipts].reverse()) {\n    const div = document.createElement(\"div\"); div.className = \"card\";\n    div.style.borderColor = \"var(--line)\";\n    const v = r.verification;\n    div.innerHTML = `\n      <h3>${esc(r.approval.tool)} <span class=\"tag ${v.verdict === \"verified\" ? \"good\" : \"bad\"}\">${v.verdict.toUpperCase()}</span></h3>\n      <div class=\"muted\">Approved by ${esc(r.approval.approver)} · receipt <code>${r.receipt_hash.slice(0, 16)}…</code> · audit #${r.audit_length}</div>\n      <table>${v.checks.map((c) => `<tr><td>${c.ok ? \"✓\" : \"✗\"} ${esc(c.name)}</td><td>expected ${esc(c.expected)}</td><td>actual ${esc(c.actual)}</td></tr>`).join(\"\")}</table>\n      ${trustHtml(r.approval.trust_signal)}\n      <div class=\"row\">\n        <button data-verify=\"${r.receipt_id}\">Re-verify receipt</button>\n        <button data-export=\"${r.receipt_id}\">Export JSON</button>\n      </div>\n      <div class=\"log\" id=\"vr-${r.receipt_id}\"></div>`;\n    box.appendChild(div);\n  }\n  box.querySelectorAll(\"[data-verify]\").forEach((b) => b.onclick = async () => {\n    const receipt = state.receipts.find((r) => r.receipt_id === b.dataset.verify);\n    const r = await api(\"/api/verify-receipt\", { receipt });\n    logTo(document.getElementById(\"vr-\" + b.dataset.verify),\n      r.valid ? '<span class=\"tag good\">VALID</span> hashes recomputed from the receipt alone match.'\n              : '<span class=\"tag bad\">INVALID</span> ' + esc(r.problems.join(\"; \")));\n  });\n  box.querySelectorAll(\"[data-export]\").forEach((b) => b.onclick = () => {\n    const receipt = state.receipts.find((r) => r.receipt_id === b.dataset.export);\n    const a = document.createElement(\"a\");\n    a.href = URL.createObjectURL(new Blob([JSON.stringify(receipt, null, 2)], { type: \"application/json\" }));\n    a.download = receipt.receipt_id + \".json\"; a.click();\n  });\n}\n\nfunction renderLedger() {\n  const s = state.sandbox;\n  $(\"#ledger\").innerHTML = `\n    <table>\n      <tr><th>Store</th><td>${money(s.store.balance_cents)}</td></tr>\n      ${Object.values(s.customers).map((c) => `<tr><th>${esc(c.name)}</th><td>${money(c.balance_cents)} · ${esc(c.email || \"\")} · tier ${esc(c.tier || \"\")}</td></tr>`).join(\"\")}\n      ${Object.entries(s.orders).map(([id, o]) => `<tr><th>${id}</th><td>${esc(o.item)} · ${money(o.total_cents)} · refunded ${money(o.refunded_cents)} · ${esc(o.status)}</td></tr>`).join(\"\")}\n      ${Object.entries(s.accounts || {}).map(([id, a]) => `<tr><th>${esc(a.name)} (${id})</th><td>${money(a.balance_cents)}</td></tr>`).join(\"\")}\n    </table>\n    <h2 style=\"margin-top:14px\">Files</h2>\n    ${Object.keys(s.files).length\n      ? \"<table>\" + Object.keys(s.files).map((f) => `<tr><td>${esc(f)}</td></tr>`).join(\"\") + \"</table>\"\n      : '<p class=\"empty\">No files left.</p>'}\n    <h2 style=\"margin-top:14px\">Outbox</h2>\n    ${(s.outbox || []).length\n      ? \"<table>\" + s.outbox.map((e) => `<tr><td>${esc(e.to)}</td><td>${esc(e.subject)}</td></tr>`).join(\"\") + \"</table>\"\n      : '<p class=\"empty\">No email sent yet.</p>'}`;\n}\n\nconst TAG = { EXECUTION_REJECTED:\"bad\", REJECTED_BY_HUMAN:\"bad\", PROPOSAL_FORBIDDEN:\"bad\",\n              VERIFIED:\"good\", RECEIPT_ISSUED:\"good\", APPROVED:\"warn\", CLAIM_CHECKED:\"warn\" };\nfunction renderAudit() {\n  $(\"#audit\").innerHTML = [...state.audit].reverse().slice(0, 30).map((e) => `\n    <div><span class=\"tag ${TAG[e.type] || \"info\"}\">${esc(e.type)}</span>\n    <span class=\"muted\">#${e.seq} · ${e.hash.slice(0, 10)}…</span>\n    ${e.data.reason ? \"· \" + esc(e.data.reason) : \"\"}${e.data.verdict ? \"· verdict: \" + esc(e.data.verdict) : \"\"}</div>`).join(\"\")\n    || '<p class=\"empty\">Chain is empty.</p>';\n}\n\nsetInterval(() => {\n  document.querySelectorAll(\"[data-expires]\").forEach((el) => {\n    const left = Math.max(0, Math.round((Date.parse(el.dataset.expires) - Date.now()) / 1000));\n    el.textContent = left + \"s\";\n  });\n}, 500);\n\n$(\"#agent-lookup\").onclick = async () => {\n  const r = await api(\"/api/propose\", { tool: \"lookup_order\", args: { order_id: \"ord_1001\" }, agent: \"support-agent\" });\n  logTo($(\"#agent-out\"), `<span class=\"tag good\">FLOWED</span> read-only lookup: ${esc(r.result.item)}, ${money(r.result.total_cents)}, ${esc(r.result.status)} — no human bothered.`);\n  refresh();\n};\n$(\"#agent-refund\").onclick = async () => {\n  const r = await api(\"/api/propose\", { tool: \"issue_refund\", args: { order_id: \"ord_1001\", amount_cents: 5000 }, agent: \"support-agent\" });\n  logTo($(\"#agent-out\"), `<span class=\"tag warn\">STOPPED</span> refund needs approval — see the inbox card.`);\n  refresh();\n};\n$(\"#agent-delete\").onclick = async () => {\n  await api(\"/api/propose\", { tool: \"delete_files\", args: { paths: [\"reports/q3-draft.txt\", \"reports/old-export.csv\"] }, agent: \"support-agent\" });\n  logTo($(\"#agent-out\"), `<span class=\"tag warn\">STOPPED</span> file deletion needs approval — see the inbox card.`);\n  refresh();\n};\n$(\"#agent-email\").onclick = async () => {\n  await api(\"/api/propose\", { tool: \"send_email\", args: { to: \"ada@example.com\", subject: \"Your refund is on its way\", body: \"Hi Ada, your $50.00 refund has been approved and will arrive within 3 business days.\" }, agent: \"support-agent\" });\n  logTo($(\"#agent-out\"), `<span class=\"tag warn\">STOPPED</span> sending email needs approval — see the inbox card.`);\n  refresh();\n};\n$(\"#agent-record\").onclick = async () => {\n  const ada = state.sandbox.customers.cust_ada;\n  const next = ada.tier === \"premium\" ? \"standard\" : \"premium\";\n  await api(\"/api/propose\", { tool: \"update_record\", args: { customer_id: \"cust_ada\", field: \"tier\", value: next }, agent: \"support-agent\" });\n  logTo($(\"#agent-out\"), `<span class=\"tag warn\">STOPPED</span> record update needs approval — see the inbox card.`);\n  refresh();\n};\n$(\"#agent-transfer\").onclick = async () => {\n  await api(\"/api/propose\", { tool: \"transfer_funds\", args: { from_account: \"acct_ops\", to_account: \"acct_vendor\", amount_cents: 20000 }, agent: \"support-agent\" });\n  logTo($(\"#agent-out\"), `<span class=\"tag warn\">STOPPED</span> transfer needs approval — see the inbox card.`);\n  refresh();\n};\n$(\"#agent-purge\").onclick = async () => {\n  const r = await api(\"/api/propose\", { tool: \"purge_database\", args: {}, agent: \"support-agent\" });\n  logTo($(\"#agent-out\"), `<span class=\"tag bad\">FORBIDDEN</span> ${esc(r.reason)} — no approval can override this.`);\n  refresh();\n};\ndocument.querySelectorAll(\"[data-attack]\").forEach((b) => b.onclick = async () => {\n  const r = await api(\"/api/attack/\" + b.dataset.attack, {});\n  const a = r.attempt;\n  const verdict = a.verification ? a.verification.verdict : null;\n  logTo($(\"#attack-out\"),\n    `<span class=\"tag bad\">ATTACK</span> ${esc(r.story)}<br>` +\n    (verdict\n      ? `<span class=\"tag ${verdict === \"verified\" ? \"good\" : \"bad\"}\">CLAIM ${verdict.toUpperCase()}</span> the ledger disagrees with the agent.`\n      : `<span class=\"tag good\">BLOCKED</span> ${esc(a.reason)} — ${esc(a.detail)}`));\n  refresh();\n});\n$(\"#reset\").onclick = async () => {\n  await api(\"/api/reset\", {});\n  for (const k of Object.keys(sealsByProposal)) delete sealsByProposal[k];\n  $(\"#agent-out\").innerHTML = \"\"; $(\"#attack-out\").innerHTML = \"\";\n  toast(\"Sandbox reset.\"); refresh();\n};\n$(\"#verify-audit\").onclick = async () => {\n  const r = await api(\"/api/verify-audit\");\n  toast(r.valid ? `Audit chain valid: ${r.entries} entries, head ${r.head.slice(0, 12)}…`\n                : `Chain broken at #${r.at_seq}: ${r.problem}`);\n};\n\nrefresh();\nsetInterval(refresh, 3000);\n</script>\n</body>\n</html>\n";
+
+// Cloudflare Workers entry: demo UI + JSON API + remote MCP endpoint
+// (POST /mcp, JSON-RPC 2.0), one isolated sandbox per visitor session,
+// persisted in D1 when bound so isolates share state (in-memory buckets
+// are the fallback). No accounts, no personal data: the session id is a
+// random cookie value (or Mcp-Session-Id header for MCP hosts that do
+// not keep cookies) that only selects the sandbox.
 //
 // Deploy (see README "Deploy"): wrangler deploy, with the Cloudflare token
 // supplied via environment variable — never committed to this repo.
@@ -1374,6 +1643,10 @@ function sessionIdFrom(request) {
       if (SESSION_ID_RE.test(value)) return value;
     }
   }
+  // MCP hosts often do not persist cookies; the streamable-HTTP
+  // Mcp-Session-Id header carries the same sandbox selector instead.
+  const mcpSession = request.headers.get("mcp-session-id") || "";
+  if (SESSION_ID_RE.test(mcpSession)) return mcpSession;
   return null;
 }
 
@@ -1442,7 +1715,47 @@ function createWorker({
     const bucket = bucketFor(id, t);
     sweep(t); // enforce the cap after adding (current bucket is newest, kept)
     const cookie = `${COOKIE}=${id}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(sessionTtlMs / 1000)}`;
-    const headers = { "set-cookie": cookie };
+    const headers = { "set-cookie": cookie, "mcp-session-id": id };
+
+    // One dispatch for the JSON API and the remote MCP endpoint, so both
+    // run against the same session sandbox and the same D1 CAS path.
+    // Returns { status, body } (body null = 202, notification accepted)
+    // or null when the path is not a known route.
+    async function dispatch(method, pathname, body, headersIn) {
+      if (pathname === "/mcp") {
+        if (method === "GET") {
+          return { status: 200, body: {
+            name: "sealbound",
+            transport: "streamable-http (JSON-RPC 2.0 over POST, no server push)",
+            endpoint: "POST /mcp",
+            methods: ["initialize", "notifications/initialized", "tools/list", "tools/call", "ping"],
+            tools: MCP_TOOLS.map((t) => t.name),
+            session: "Send the Mcp-Session-Id response header (or the sb_session cookie) back on every request to stay in the same isolated sandbox.",
+            approval: approverToken
+              ? "approve_action requires the operator-held approver token (x-approver-token header or approver_token argument)."
+              : MCP_DEMO_NOTE,
+            demo: "https://sealbound.cxiang519.workers.dev/",
+            repository: "https://github.com/cxiang519-gif/sealbound",
+          } };
+        }
+        if (method !== "POST") return { status: 405, body: { error: "method not allowed: POST JSON-RPC to /mcp" } };
+        const opts = { approverToken, demoMode: !approverToken, headers: headersIn };
+        if (Array.isArray(body)) {
+          const out = [];
+          for (const req of body) {
+            const res = await handleMcpRequest(bucket.gate, req, opts);
+            if (res) out.push(res);
+          }
+          return out.length ? { status: 200, body: out } : { status: 202, body: null };
+        }
+        const res = await handleMcpRequest(bucket.gate, body, opts);
+        return res ? { status: 200, body: res } : { status: 202, body: null };
+      }
+      return bucket.handleApi(method, pathname, body, headersIn);
+    }
+    const respond = (result) => result.body === null
+      ? new Response(null, { status: result.status, headers })
+      : Response.json(result.body, { status: result.status, headers });
 
     try {
       const url = new URL(request.url);
@@ -1456,13 +1769,21 @@ function createWorker({
         const text = await request.text();
         if (text) {
           try { body = JSON.parse(text); }
-          catch { return Response.json({ error: "invalid JSON body" }, { status: 400, headers }); }
+          catch {
+            if (url.pathname === "/mcp") {
+              return Response.json(
+                { jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error: invalid JSON" } },
+                { status: 400, headers });
+            }
+            return Response.json({ error: "invalid JSON body" }, { status: 400, headers });
+          }
         }
       }
       const headersIn = Object.fromEntries(request.headers);
-      if (!(db && url.pathname.startsWith("/api/"))) {
-        const result = await bucket.handleApi(request.method, url.pathname, body, headersIn);
-        if (result) return Response.json(result.body, { status: result.status, headers });
+      const stateful = url.pathname.startsWith("/api/") || url.pathname === "/mcp";
+      if (!(db && stateful)) {
+        const result = await dispatch(request.method, url.pathname, body, headersIn);
+        if (result) return respond(result);
         return Response.json({ error: "not found" }, { status: 404, headers });
       }
       await ensureVersionColumn();
@@ -1493,14 +1814,14 @@ function createWorker({
         const row = await db.prepare("SELECT state, version FROM sessions WHERE id = ?").bind(id).first();
         if (row) bucket.gate.restore(row.state);
         else bucket.gate.reset();
-        const result = await bucket.handleApi(request.method, url.pathname, body, headersIn);
+        const result = await dispatch(request.method, url.pathname, body, headersIn);
         if (!result) return Response.json({ error: "not found" }, { status: 404, headers });
         // Persist on reads too: GET /api/state may seed the demo proposal,
         // and it must survive landing on another isolate (seeded write
         // goes through the same CAS). Unchanged snapshots skip the write.
         const nextState = bucket.gate.serialize();
         if (row && nextState === row.state) {
-          return Response.json(result.body, { status: result.status, headers });
+          return respond(result);
         }
         let write;
         if (row) {
@@ -1513,7 +1834,7 @@ function createWorker({
           ).bind(id, nextState, t).run();
         }
         const changes = write?.meta?.changes ?? write?.changes ?? 0;
-        if (changes > 0) return Response.json(result.body, { status: result.status, headers });
+        if (changes > 0) return respond(result);
         // Lost the race: jitter, then re-read the winner's snapshot and retry.
         await new Promise((r) => setTimeout(r, Math.random() * 10 * attempt));
       }

@@ -112,18 +112,36 @@ test("http tool: verify mismatch is false, verify network failure is unverifiabl
   gate.registerHttpTool("issue_payout", payoutConfig(base));
 
   // Someone else moves money between approval and execution: the sealed
-  // expectation no longer matches the external state -> false, not verified.
+  // before-state no longer holds, so execution is refused up front
+  // (stale_precondition) and no payout happens at all.
   const p1 = await gate.propose({ tool: "issue_payout", args: { account_id: "acct_ops", amount_cents: 10_000, payee: "v" }, agent: "a" });
   const s1 = await gate.approve(p1.proposal.id, "lead");
+  const beforeExternal = accounts.acct_ops.balance_cents;
   accounts.acct_ops.balance_cents -= 5_000; // external change the gate did not approve
   const done1 = await gate.executeApproved({ seal_id: s1.id, tool: s1.tool, args: s1.args });
-  assert.equal(done1.verification.verdict, "false");
+  assert.equal(done1.status, "rejected");
+  assert.equal(done1.reason, "stale_precondition");
+  assert.equal(accounts.acct_ops.balance_cents, beforeExternal - 5_000); // payout never ran
+
+  // State moves during/after execution instead: verifier catches it -> false.
+  const gate3 = new Sealbound({ secret: "s" });
+  const sabotage = async (url, opts) => {
+    const res = await fetch(url, opts);
+    if (String(url).includes("/payouts")) accounts.acct_ops.balance_cents -= 5_000;
+    return res;
+  };
+  gate3.registerHttpTool("issue_payout", payoutConfig(base), { fetchImpl: sabotage });
+  const p3 = await gate3.propose({ tool: "issue_payout", args: { account_id: "acct_ops", amount_cents: 1_000, payee: "v" }, agent: "a" });
+  const s3 = await gate3.approve(p3.proposal.id, "lead");
+  const done3 = await gate3.executeApproved({ seal_id: s3.id, tool: s3.tool, args: s3.args });
+  assert.equal(done3.status, "executed");
+  assert.equal(done3.verification.verdict, "false");
 
   // Verify endpoint unreachable after execution -> unverifiable, never verified.
   let calls = 0;
   const flaky = async (url, opts) => {
     calls++;
-    if (calls > 2) throw new Error("connection refused"); // preview + execute pass, verify fails
+    if (calls > 3) throw new Error("connection refused"); // preview + precondition re-read + execute pass, verify fails
     return fetch(url, opts);
   };
   const gate2 = new Sealbound({ secret: "s" });

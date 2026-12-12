@@ -1,12 +1,15 @@
 # Sealbound
 
+[![tests](https://github.com/cxiang519-gif/sealbound/actions/workflows/test.yml/badge.svg)](https://github.com/cxiang519-gif/sealbound/actions/workflows/test.yml)
+
 **Approve the exact action. Verify the actual outcome. Keep the receipt.**
 
 > **Evidence, up front**
-> - **67 automated tests** (`node --test`): closed loop across all built-in
+> - **75 automated tests** (`node --test`): closed loop across all built-in
 >   scenarios, tamper/replay/expiry, concurrent-replay in-process and
 >   across Worker isolates (D1 compare-and-swap), claim-hitchhiking
->   rejection, aggregate over-refund/over-transfer guards,
+>   rejection, aggregate over-refund/over-transfer guards, stale-precondition
+>   refusal (two legitimate approved actions cannot false-judge each other),
 >   amount/path/record validation, approver-token gating, Wellknown
 >   degradation, custom-API tools, declarative HTTP proxy tools (incl.
 >   preview/verify failure paths), D1 session persistence.
@@ -21,6 +24,9 @@
 >   external system either way.
 > - **Live demo:** https://sealbound.cxiang519.workers.dev/ (isolated
 >   sandbox per visitor, attack bench included).
+> - **Remote MCP endpoint:** https://sealbound.cxiang519.workers.dev/mcp —
+>   the same six tools over streamable HTTP, no clone needed; `GET /mcp`
+>   describes it.
 
 Sealbound is an approval gate and outcome checker for agent actions — not
 a risk scorer. It does not judge whether an action is wise; it guarantees
@@ -45,13 +51,21 @@ Sealbound closes that loop:
 3. **Execution gate.** Presented parameters must match the sealed ones.
    Tampering, replay, and expired approvals are rejected, and every attempt —
    including refusals — is written to an append-only, hash-chained audit log.
+   The sealed **precondition** (the before-state the approver saw: balances,
+   order refunded total, record value + version, file presence + hash) is
+   re-checked at execution; if it moved — typically another approved action
+   executed first — execution is refused as `stale_precondition` before any
+   money moves, the seal is consumed, and the action must be re-proposed and
+   re-approved against current state. Two legitimate approved refunds or
+   transfers therefore never execute-then-verify-"false" against each other.
 4. **Independent verification.** After execution, a verifier reads the ledger
    / file state directly and compares it against the sealed expected effect.
    The agent's own report is never the evidence. A completion claim is
    judged **false** unless an execution-ledger entry bound to that exact
-   proposal/sealed intent exists *and* the world matches — another action
-   that happens to push balances/fields to the expected state cannot
-   verify someone else's claim.
+   proposal/sealed intent exists — another action that happens to push
+   balances/fields to the expected state cannot verify someone else's
+   claim. An executed proposal is judged on its execution-time receipt, so
+   later legitimate state movement does not revoke a verified execution.
 5. **One receipt.** Approval, execution, and verification are bound into a
    single receipt that anyone can export and re-check offline: recomputing
    the hashes catches any tampering with the contents; checking the HMAC
@@ -95,8 +109,9 @@ verification → receipt loop:
 | `purge_database` | forbidden | — | refused outright, no approval overrides |
 
 Money tools share the same discipline: positive integer cents, a $1,000
-hard ceiling, propose-time balance checks, and an execution-time re-check
-so parallel approved actions cannot aggregate past a balance. The demo UI
+hard ceiling, propose-time balance checks, an execution-time precondition
+re-check (above), and aggregate guards in the executor itself as defence
+in depth, so parallel approved actions cannot aggregate past a balance. The demo UI
 has one-click proposals for every scenario; `get_state` exposes the full
 sandbox (ledger, orders, files, accounts, outbox, customer records).
 
@@ -138,6 +153,40 @@ agent that can reach the MCP server still cannot approve its own proposal.
 Proposal TTLs are clamped to 10–600 seconds regardless of what the agent
 asks for, and refund amounts must be positive integer cents within the
 order's remaining refundable balance.
+
+### Remote MCP endpoint (no clone needed)
+
+The deployed Worker also serves the same six tools over streamable HTTP
+(JSON-RPC 2.0: `initialize`, `tools/list`, `tools/call`, `ping`) at
+**https://sealbound.cxiang519.workers.dev/mcp** — point any MCP host at
+the URL and call it. `GET /mcp` returns a JSON description of the
+endpoint. Each caller gets the same isolated sandbox as the web demo:
+send the `Mcp-Session-Id` response header (or the `sb_session` cookie)
+back on every request to stay in one sandbox; state persists across
+Worker isolates via D1 compare-and-swap, so concurrent replay of one
+seal still executes exactly once. stdio and remote share one tool table
+(`src/mcp-tools.js`), so the two transports cannot drift.
+
+```json
+{
+  "mcpServers": {
+    "sealbound": {
+      "type": "http",
+      "url": "https://sealbound.cxiang519.workers.dev/mcp"
+    }
+  }
+}
+```
+
+Approval posture remotely matches the HTTP API: when
+`SEALBOUND_APPROVER_TOKEN` is configured on the Worker, `approve_action`
+requires it via the `x-approver-token` header or the `approver_token`
+argument; on the public demo (no token configured) approval is
+unauthenticated inside your own isolated sandbox and the result carries
+`demo_mode: true` with that disclosure. The stdio server has no demo
+posture — without the token it always refuses approval. The local demo
+server (`node src/server.js`) serves the same `POST /mcp` endpoint on
+`http://localhost:8787/mcp`.
 
 ## Bring your own API
 
@@ -226,6 +275,8 @@ next to the exact expected effect, and is sealed into the receipt, so the
 receipt shows what evidence the approver decided on.
 
 Anonymous reads only (no account, no key, 30 req/min; results cached 60s).
+Each attempt times out at 900ms (one retry, so a proposal waits at most
+~1.8s on the signal) — approver context is never worth stalling on.
 If Wellknown is unreachable, rate-limited, or has no candidate, the signal
 degrades to **unknown** — no evidence, never a guess — and the approval flow
 is unaffected. After one retry, a previously observed snapshot may be shown
@@ -240,14 +291,19 @@ the capability, not a verdict on the sandbox tool itself.
   WebCrypto, so the same core runs in Node and in Cloudflare Workers.
   Canonical JSON (sorted keys, integer cents — no floats cross the seal
   boundary) → SHA-256 binding hash → HMAC-SHA256 signature.
-- `src/server.js` — zero-dependency HTTP server: demo UI + JSON API.
+- `src/server.js` — zero-dependency HTTP server: demo UI + JSON API +
+  `POST /mcp`.
 - `src/mcp.js` — MCP stdio server over the same core.
+- `src/mcp-tools.js` — the shared MCP tool table + JSON-RPC dispatch used
+  by stdio, the Worker `POST /mcp`, and the local server, so transports
+  cannot drift.
 - `src/wellknown.js` — Wellknown trust-signal lookup with timeout, cache,
   and graceful degradation to `unknown`.
 - `public/index.html` — approval inbox, attack bench, ledger, audit chain.
 - `src/api.js` — the JSON API + attack bench, shared by both servers.
-- `src/worker.js` — Cloudflare Workers entry: same UI/API, one isolated
-  sandbox per visitor session (random cookie), persisted in Cloudflare D1
+- `src/worker.js` — Cloudflare Workers entry: same UI/API plus the remote
+  MCP endpoint (`POST /mcp`), one isolated sandbox per visitor session
+  (random cookie or `Mcp-Session-Id` header), persisted in Cloudflare D1
   so requests landing on different isolates see the same state; in-memory
   buckets are the fallback when no D1 binding exists. D1 writes are
   compare-and-swap on a snapshot `version` column (added in place to
@@ -348,6 +404,12 @@ forbidden actions were attempted live against the gate.
   declarative HTTP config are supported; a transparent proxy mode for
   existing MCP servers is still next, not built). Actions whose effects live in systems the verifier
   cannot read come back **unverifiable**, never silently "verified".
+- Precondition refusal trades a re-approval for correctness: if state
+  moves between approval and execution, the action does not run against a
+  stale snapshot, even when it would still have been safe. Email has no
+  precondition (append-only outbox). For custom/HTTP tools the sealed
+  `before` object is re-read via preview at execution, so previews must be
+  read-only; tools that seal no `before` get no precondition check.
 - This is a hackathon build: per-session sandbox state (D1-persisted in
   the Worker), no accounts. There is no known default signing secret —
   unset means a random secret (shared via D1 in the Worker); set

@@ -234,7 +234,7 @@ test("seeded demo proposal: fresh state and reset both show an approval card", a
   assert.equal(after.sandbox.store.balance_cents, 500_000);
 });
 
-test("aggregate over-refund: second approved full refund fails at execution, money unmoved", async () => {
+test("aggregate over-refund: second approved full refund refused stale_precondition, money unmoved", async () => {
   const gate = fresh();
   // ord_1002 total is 4900; both proposals pass propose-time validation
   // because neither has executed yet.
@@ -250,17 +250,20 @@ test("aggregate over-refund: second approved full refund fails at execution, mon
   assert.equal(first.verification.verdict, "verified");
   const storeAfterFirst = gate.sandbox.store.balance_cents;
   const second = await gate.executeApproved({ seal_id: sealB.id, tool: "issue_refund", args: sealB.args });
-  assert.equal(second.status, "execution_failed");
-  assert.match(second.execution.error, /exceeds remaining refundable/);
+  assert.equal(second.status, "rejected");
+  assert.equal(second.reason, "stale_precondition");
   assert.equal(second.verification.verdict, "unverifiable");
   assert.ok(second.receipt);
   // No money moved on the second execution; refunded total capped at total.
   assert.equal(gate.sandbox.store.balance_cents, storeAfterFirst);
   assert.equal(gate.sandbox.orders.ord_1002.refunded_cents, 4900);
-  assert.ok(gate.audit.some((e) => e.type === "EXECUTION_FAILED"));
+  assert.ok(gate.audit.some((e) => e.type === "EXECUTION_REJECTED" && e.data.reason === "stale_precondition"));
+  // Seal is consumed: replaying it is replay, not a second chance.
+  const replay = await gate.executeApproved({ seal_id: sealB.id, tool: "issue_refund", args: sealB.args });
+  assert.equal(replay.reason, "replay");
 });
 
-test("double delete: second approved deletion of same file fails at execution", async () => {
+test("double delete: second approved deletion of same file refused stale_precondition", async () => {
   const gate = fresh();
   const mk = () => gate.propose({
     tool: "delete_files", args: { paths: ["notes/keep-me.txt"] }, agent: "evil-agent",
@@ -272,8 +275,8 @@ test("double delete: second approved deletion of same file fails at execution", 
   const first = await gate.executeApproved({ seal_id: sealA.id, tool: "delete_files", args: sealA.args });
   assert.equal(first.status, "executed");
   const second = await gate.executeApproved({ seal_id: sealB.id, tool: "delete_files", args: sealB.args });
-  assert.equal(second.status, "execution_failed");
-  assert.match(second.execution.error, /no longer exists/);
+  assert.equal(second.status, "rejected");
+  assert.equal(second.reason, "stale_precondition");
 });
 
 test("whitespace variants cannot dodge separation of duties", async () => {
@@ -287,4 +290,65 @@ test("whitespace variants cannot dodge separation of duties", async () => {
   await assert.rejects(() => gate.approve(proposal.id, "   "), /non-empty/);
   const seal = await gate.approve(proposal.id, " store-owner ");
   assert.equal(seal.approver, "store-owner"); // sealed trimmed
+});
+
+test("stale precondition: two legitimate partial refunds, second refused then re-proposed cleanly", async () => {
+  const gate = fresh();
+  const mk = () => gate.propose({
+    tool: "issue_refund", args: { order_id: "ord_1001", amount_cents: 2000 }, agent: "support-agent",
+  });
+  const a = await mk();
+  const b = await mk();
+  const sealA = await gate.approve(a.proposal.id, "store-owner");
+  const sealB = await gate.approve(b.proposal.id, "store-owner");
+  const first = await gate.executeApproved({ seal_id: sealA.id, tool: sealA.tool, args: sealA.args });
+  assert.equal(first.status, "executed");
+  assert.equal(first.verification.verdict, "verified");
+  const storeAfterFirst = gate.sandbox.store.balance_cents;
+  // Second approval was sealed against the pre-first balances: refused
+  // before money moves instead of executing and verifying "false".
+  const second = await gate.executeApproved({ seal_id: sealB.id, tool: sealB.tool, args: sealB.args });
+  assert.equal(second.status, "rejected");
+  assert.equal(second.reason, "stale_precondition");
+  assert.equal(gate.sandbox.store.balance_cents, storeAfterFirst);
+  // Re-propose against current state, re-approve: executes and verifies.
+  const c = await mk();
+  const sealC = await gate.approve(c.proposal.id, "store-owner");
+  const third = await gate.executeApproved({ seal_id: sealC.id, tool: sealC.tool, args: sealC.args });
+  assert.equal(third.status, "executed");
+  assert.equal(third.verification.verdict, "verified");
+  // Claim for the first refund still verifies after later legitimate
+  // movement: judged on its execution-time receipt, not absolute state.
+  const claim = await gate.claimCompletion({ proposal_id: a.proposal.id, claim: "First refund done." });
+  assert.equal(claim.verification.verdict, "verified");
+  // Claim for the refused proposal is false: no execution record.
+  const refusedClaim = await gate.claimCompletion({ proposal_id: b.proposal.id, claim: "Second refund done." });
+  assert.equal(refusedClaim.verification.verdict, "false");
+});
+
+test("stale precondition: two legitimate transfers, second refused then re-proposed cleanly", async () => {
+  const gate = fresh();
+  const mk = () => gate.propose({
+    tool: "transfer_funds",
+    args: { from_account: "acct_ops", to_account: "acct_vendor", amount_cents: 10_000 },
+    agent: "ops-agent",
+  });
+  const a = await mk();
+  const b = await mk();
+  const sealA = await gate.approve(a.proposal.id, "finance-lead");
+  const sealB = await gate.approve(b.proposal.id, "finance-lead");
+  const first = await gate.executeApproved({ seal_id: sealA.id, tool: sealA.tool, args: sealA.args });
+  assert.equal(first.verification.verdict, "verified");
+  const second = await gate.executeApproved({ seal_id: sealB.id, tool: sealB.tool, args: sealB.args });
+  assert.equal(second.status, "rejected");
+  assert.equal(second.reason, "stale_precondition");
+  assert.equal(gate.sandbox.accounts.acct_ops.balance_cents, 90_000); // money unmoved
+  const c = await mk();
+  const sealC = await gate.approve(c.proposal.id, "finance-lead");
+  const third = await gate.executeApproved({ seal_id: sealC.id, tool: sealC.tool, args: sealC.args });
+  assert.equal(third.status, "executed");
+  assert.equal(third.verification.verdict, "verified");
+  assert.equal(gate.sandbox.accounts.acct_ops.balance_cents, 80_000);
+  const claim = await gate.claimCompletion({ proposal_id: a.proposal.id, claim: "First transfer done." });
+  assert.equal(claim.verification.verdict, "verified");
 });
