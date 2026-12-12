@@ -292,6 +292,30 @@ test("whitespace variants cannot dodge separation of duties", async () => {
   assert.equal(seal.approver, "store-owner"); // sealed trimmed
 });
 
+test("case variants cannot dodge separation of duties", async () => {
+  const gate = fresh();
+  const { proposal } = await gate.propose({
+    tool: "issue_refund", args: { order_id: "ord_1001", amount_cents: 5000 }, agent: "qa-agent",
+  });
+  await assert.rejects(() => gate.approve(proposal.id, "QA-AGENT"), /separation of duties/);
+  await assert.rejects(() => gate.approve(proposal.id, "Qa-Agent"), /separation of duties/);
+  await assert.rejects(() => gate.approve(proposal.id, "  QA-AGENT  "), /separation of duties/);
+  assert.equal(gate.proposals.get(proposal.id).status, "pending");
+  const seal = await gate.approve(proposal.id, "Store-Owner");
+  assert.equal(seal.approver, "Store-Owner"); // display name kept as given
+});
+
+test("case variants cannot dodge separation of duties (reverse direction)", async () => {
+  const gate = fresh();
+  const { proposal } = await gate.propose({
+    tool: "issue_refund", args: { order_id: "ord_1001", amount_cents: 5000 }, agent: "QA-AGENT",
+  });
+  await assert.rejects(() => gate.approve(proposal.id, "qa-agent"), /separation of duties/);
+  await assert.rejects(() => gate.approve(proposal.id, " qa-agent "), /separation of duties/);
+  const seal = await gate.approve(proposal.id, "human");
+  assert.equal(seal.approver, "human");
+});
+
 test("stale precondition: two legitimate partial refunds, second refused then re-proposed cleanly", async () => {
   const gate = fresh();
   const mk = () => gate.propose({

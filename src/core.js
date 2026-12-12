@@ -646,10 +646,12 @@ export class Sealbound {
     if (typeof approver !== "string" || !approver.trim()) throw new Error("approver must be a non-empty name");
     approver = approver.trim();
     // Separation of duties: the proposing agent cannot approve its own
-    // proposal under the same (trimmed) name. This is a name check, not
+    // proposal under the same name. Comparison is normalized (trim +
+    // case-folding) so "QA-AGENT" cannot approve "qa-agent"'s proposal;
+    // display names are kept as given. This is a name check, not
     // authentication — the approver token (MCP / production HTTP) is the
     // real gate; the name check stops the honest-mistake and rename cases.
-    if (approver === p.agent) {
+    if (approver.trim().toLowerCase() === String(p.agent).trim().toLowerCase()) {
       await this.log("APPROVAL_SELF_ATTEMPT", { proposal_id: p.id, agent: p.agent });
       throw new Error("separation of duties: the proposing agent cannot approve its own proposal");
     }
