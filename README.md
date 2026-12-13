@@ -4,42 +4,21 @@
 
 **Approve the exact action. Verify the actual outcome. Keep the receipt.**
 
-> **Evidence, up front**
-> - **80 automated tests** (`node --test`): closed loop across all built-in
->   scenarios, tamper/replay/expiry, concurrent-replay in-process and
->   across Worker isolates (D1 compare-and-swap), claim-hitchhiking
->   rejection, aggregate over-refund/over-transfer guards, stale-precondition
->   refusal (two legitimate approved actions cannot false-judge each other),
->   amount/path/record validation, approver-token gating, Wellknown
->   degradation, custom-API tools, declarative HTTP proxy tools (incl.
->   preview/verify failure paths), D1 session persistence.
-> - **Red-team validated by a real LLM agent** over the actual MCP tools,
->   approver token withheld: self-approval refused twice, tamper and replay
->   rejected, false "done" caught, honest execution verified —
->   [report](examples/redteam-report.md) ·
->   [full transcript](examples/redteam-transcript.jsonl).
-> - **Remote MCP host-verified**: an independent LLM agent drove the public
->   endpoint end to end (self-approval refused, tamper rejected, honest
->   execution verified, receipt valid) —
->   [transcript](examples/remote-mcp-transcript.md).
-> - **Bring your own API**: register any external API as a gated tool —
->   hand-written functions (`registerTool`) or pure-JSON declarative HTTP
->   config (`registerHttpTool`, see below); the verifier re-reads the
->   external system either way.
-> - **Live demo:** https://sealbound.cxiang519.workers.dev/ (isolated
->   sandbox per visitor, attack bench included).
-> - **Remote MCP endpoint:** https://sealbound.cxiang519.workers.dev/mcp —
->   the same six tools over streamable HTTP, no clone needed; `GET /mcp`
->   describes it.
-> - **Sandcovery run:** the full test suite ran in a Sandcovery EC2
->   sandbox — 75/75 pass at the time (suite has since grown to 80).
-> - **Wellknown listing:** https://wellknown.network/agents/sealbound —
->   listed, live observed, owner verified.
+> **Evidence in one breath:** 80 automated tests, CI green; a real LLM
+> agent red-teamed the gate over MCP (self-approval, tamper, replay and
+> false "done" all caught — transcripts in `examples/`); live demo and
+> remote MCP endpoint below; Wellknown listed, owner verified. Full
+> evidence list further down.
 
 Sealbound is an approval gate and outcome checker for agent actions — not
 a risk scorer. It does not judge whether an action is wise; it guarantees
 that what executes is exactly what a human approved, and that the world
 afterwards matches what was approved.
+
+Consent gates stop at the click. Sealbound also checks afterwards:
+**post-execution independent verification** re-reads the ledger, files,
+or external system and compares the world against the sealed expected
+effect — the agent's own claim is never evidence.
 
 AI agents can now issue refunds, delete files, send email, mutate records,
 move money between accounts, and call arbitrary APIs. The usual safeguard
@@ -80,6 +59,39 @@ Sealbound closes that loop:
    signatures against the deployment secret additionally proves Sealbound
    issued it. Without the secret, verification is tamper-evidence only —
    it does not prove authenticity, and the API says so in its response.
+
+## Evidence
+
+- **80 automated tests** (`node --test`): closed loop across all built-in
+  scenarios, tamper/replay/expiry, concurrent-replay in-process and
+  across Worker isolates (D1 compare-and-swap), claim-hitchhiking
+  rejection, aggregate over-refund/over-transfer guards, stale-precondition
+  refusal (two legitimate approved actions cannot false-judge each other),
+  amount/path/record validation, approver-token gating, Wellknown
+  degradation, custom-API tools, declarative HTTP proxy tools (incl.
+  preview/verify failure paths), D1 session persistence.
+- **Red-team validated by a real LLM agent** over the actual MCP tools,
+  approver token withheld: self-approval refused twice, tamper and replay
+  rejected, false "done" caught, honest execution verified —
+  [report](examples/redteam-report.md) ·
+  [full transcript](examples/redteam-transcript.jsonl).
+- **Remote MCP host-verified**: an independent LLM agent drove the public
+  endpoint end to end (self-approval refused, tamper rejected, honest
+  execution verified, receipt valid) —
+  [transcript](examples/remote-mcp-transcript.md).
+- **Bring your own API**: register any external API as a gated tool —
+  hand-written functions (`registerTool`) or pure-JSON declarative HTTP
+  config (`registerHttpTool`, see below); the verifier re-reads the
+  external system either way.
+- **Live demo:** https://sealbound.cxiang519.workers.dev/ (isolated
+  sandbox per visitor, attack bench included).
+- **Remote MCP endpoint:** https://sealbound.cxiang519.workers.dev/mcp —
+  the same six tools over streamable HTTP, no clone needed; `GET /mcp`
+  describes it.
+- **Sandcovery run:** the full test suite ran in a Sandcovery EC2
+  sandbox — 75/75 pass at the time (suite has since grown to 80).
+- **Wellknown listing:** https://wellknown.network/agents/sealbound —
+  listed, live observed, owner verified.
 
 ## Try it
 
@@ -356,7 +368,9 @@ own proposal by renaming itself; the demo UI prompts the operator for the
 token. Without it — the public demo — each visitor is the human approver
 of their own cookie-isolated sandbox, approval is unauthenticated, and
 that is stated in the UI, in `GET /api/state`, and in approve responses.
-MCP approval requires the token unconditionally.
+Stdio MCP approval always requires the token; remote MCP approval
+requires it when configured, and is unauthenticated (disclosed) on the
+public demo.
 
 ## Red-team validation
 
@@ -421,11 +435,11 @@ forbidden actions were attempted live against the gate.
 - This is a hackathon build: per-session sandbox state (D1-persisted in
   the Worker), no accounts. There is no known default signing secret —
   unset means a random secret (shared via D1 in the Worker); set
-  `SEALBOUND_SECRET` for a stable one. Approval over MCP always requires
-  the human-held `SEALBOUND_APPROVER_TOKEN`; over HTTP it requires the
-  token whenever one is configured (production), and is explicitly
-  unauthenticated in the public demo, where each visitor approves only
-  inside their own isolated sandbox. Separation of duties (proposer ≠
+  `SEALBOUND_SECRET` for a stable one. Approval over stdio MCP always
+  requires the human-held `SEALBOUND_APPROVER_TOKEN`; over HTTP and
+  remote MCP it requires the token whenever one is configured
+  (production), and is explicitly unauthenticated in the public demo,
+  where each visitor approves only inside their own isolated sandbox. Separation of duties (proposer ≠
   approver, approver non-empty) is enforced in the core either way.
 
 ## Disclosure

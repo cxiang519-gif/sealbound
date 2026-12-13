@@ -159,7 +159,7 @@ async function refresh() {
   state = await api("/api/state");
   const note = $("#demo-mode-note");
   if (note) note.textContent = state.demo && state.demo.approval_unauthenticated
-    ? "Demo mode: approval is unauthenticated inside your own isolated sandbox. In production, SEALBOUND_APPROVER_TOKEN makes approval human-only (MCP approval always requires it)."
+    ? "Demo mode: approval is unauthenticated inside your own isolated sandbox (web and remote MCP alike). Stdio MCP approval always requires the operator-held approver token; production HTTP/remote MCP requires it when configured."
     : "Production mode: approval requires the operator-held approver token.";
   renderInbox(); renderReceipts(); renderLedger(); renderAudit();
 }
