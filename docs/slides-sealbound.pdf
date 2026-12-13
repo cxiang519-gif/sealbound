@@ -1,0 +1,416 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+2 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>
+endobj
+3 0 obj
+<< /Length 3030 >>
+stream
+0.043 0.059 0.102 rg 0 0 960 540 re f
+0.369 0.918 0.831 rg 0 0 960 5 re f
+BT /F2 13 Tf 0.369 0.918 0.831 rg 56.0 485.0 Td (SEALBOUND) Tj ET
+BT /F2 34 Tf 0.902 0.922 0.961 rg 56.0 440.0 Td (Approvals agents can't forge) Tj ET
+0.369 0.918 0.831 rg 56 424 92 4 re f
+BT /F1 11 Tf 0.604 0.659 0.765 rg 56.0 29.0 Td (Sealbound | NightOwls) Tj ET
+BT /F1 24 Tf 0.604 0.659 0.765 rg 56.0 370.0 Td (Approve the exact action. Verify the actual outcome. Keep the) Tj ET
+BT /F1 24 Tf 0.604 0.659 0.765 rg 56.0 336.0 Td (receipt.) Tj ET
+BT /F1 18 Tf 0.902 0.922 0.961 rg 56.0 294.0 Td (A closed loop for agent oversight: sealed human approval before the action, independent) Tj ET
+BT /F1 18 Tf 0.902 0.922 0.961 rg 56.0 267.0 Td (verification after it, one receipt binding both.) Tj ET
+0.078 0.106 0.180 rg 0.169 0.216 0.329 RG 1.2 w 68 120 m 196 120 l 208 120 208 132 v 208 206 l 208 218 196 218 v 68 218 l 56 218 56 206 v 56 132 l 56 120 68 120 v h B
+BT /F2 22 Tf 0.369 0.918 0.831 rg 72.0 180.0 Td (1) Tj ET
+BT /F2 14 Tf 0.902 0.922 0.961 rg 72.0 154.0 Td (Risk tiers) Tj ET
+0.369 0.918 0.831 RG 2 w 212 169 m 232 169 l S
+0.369 0.918 0.831 RG 2 w 232 169 m 223 174 l S
+0.369 0.918 0.831 RG 2 w 232 169 m 223 164 l S
+0.078 0.106 0.180 rg 0.169 0.216 0.329 RG 1.2 w 248 120 m 376 120 l 388 120 388 132 v 388 206 l 388 218 376 218 v 248 218 l 236 218 236 206 v 236 132 l 236 120 248 120 v h B
+BT /F2 22 Tf 0.369 0.918 0.831 rg 252.0 180.0 Td (2) Tj ET
+BT /F2 14 Tf 0.902 0.922 0.961 rg 252.0 154.0 Td (Sealed approval) Tj ET
+0.369 0.918 0.831 RG 2 w 392 169 m 412 169 l S
+0.369 0.918 0.831 RG 2 w 412 169 m 403 174 l S
+0.369 0.918 0.831 RG 2 w 412 169 m 403 164 l S
+0.078 0.106 0.180 rg 0.169 0.216 0.329 RG 1.2 w 428 120 m 556 120 l 568 120 568 132 v 568 206 l 568 218 556 218 v 428 218 l 416 218 416 206 v 416 132 l 416 120 428 120 v h B
+BT /F2 22 Tf 0.369 0.918 0.831 rg 432.0 180.0 Td (3) Tj ET
+BT /F2 14 Tf 0.902 0.922 0.961 rg 432.0 154.0 Td (Execution gate) Tj ET
+0.369 0.918 0.831 RG 2 w 572 169 m 592 169 l S
+0.369 0.918 0.831 RG 2 w 592 169 m 583 174 l S
+0.369 0.918 0.831 RG 2 w 592 169 m 583 164 l S
+0.078 0.106 0.180 rg 0.169 0.216 0.329 RG 1.2 w 608 120 m 736 120 l 748 120 748 132 v 748 206 l 748 218 736 218 v 608 218 l 596 218 596 206 v 596 132 l 596 120 608 120 v h B
+BT /F2 22 Tf 0.369 0.918 0.831 rg 612.0 180.0 Td (4) Tj ET
+BT /F2 14 Tf 0.902 0.922 0.961 rg 612.0 154.0 Td (Independent) Tj ET
+BT /F2 14 Tf 0.902 0.922 0.961 rg 612.0 135.0 Td (verification) Tj ET
+0.369 0.918 0.831 RG 2 w 752 169 m 772 169 l S
+0.369 0.918 0.831 RG 2 w 772 169 m 763 174 l S
+0.369 0.918 0.831 RG 2 w 772 169 m 763 164 l S
+0.078 0.106 0.180 rg 0.169 0.216 0.329 RG 1.2 w 788 120 m 916 120 l 928 120 928 132 v 928 206 l 928 218 916 218 v 788 218 l 776 218 776 206 v 776 132 l 776 120 788 120 v h B
+BT /F2 22 Tf 0.369 0.918 0.831 rg 792.0 180.0 Td (5) Tj ET
+BT /F2 14 Tf 0.902 0.922 0.961 rg 792.0 154.0 Td (One receipt) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 56.0 73.0 Td (MCP-native  |  zero dependency  |  judge-playable attack bench) Tj ET
+endstream
+endobj
+4 0 obj
+<< /Length 2301 >>
+stream
+0.043 0.059 0.102 rg 0 0 960 540 re f
+0.369 0.918 0.831 rg 0 0 960 5 re f
+BT /F2 13 Tf 0.369 0.918 0.831 rg 56.0 485.0 Td (THE PROBLEM) Tj ET
+BT /F2 34 Tf 0.902 0.922 0.961 rg 56.0 440.0 Td (A yes/no click bound to nothing) Tj ET
+0.369 0.918 0.831 rg 56 424 92 4 re f
+BT /F1 11 Tf 0.604 0.659 0.765 rg 56.0 29.0 Td (Sealbound | NightOwls) Tj ET
+0.078 0.106 0.180 rg 0.169 0.216 0.329 RG 1.2 w 68 272 m 454 272 l 466 272 466 284 v 466 388 l 466 400 454 400 v 68 400 l 56 400 56 388 v 56 284 l 56 272 68 272 v h B
+BT /F2 19 Tf 0.984 0.749 0.141 rg 78.0 365.0 Td (Tamper after approval) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 78.0 337.0 Td (Approved a $50 refund; the agent executes) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 78.0 316.8 Td ($500. Nothing compares the two.) Tj ET
+0.078 0.106 0.180 rg 0.169 0.216 0.329 RG 1.2 w 506 272 m 892 272 l 904 272 904 284 v 904 388 l 904 400 892 400 v 506 400 l 494 400 494 388 v 494 284 l 494 272 506 272 v h B
+BT /F2 19 Tf 0.984 0.749 0.141 rg 516.0 365.0 Td (Replay an old approval) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 516.0 337.0 Td (Yesterday's yes quietly authorizes today's) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 516.0 316.8 Td (action, again.) Tj ET
+0.078 0.106 0.180 rg 0.169 0.216 0.329 RG 1.2 w 68 122 m 454 122 l 466 122 466 134 v 466 238 l 466 250 454 250 v 68 250 l 56 250 56 238 v 56 134 l 56 122 68 122 v h B
+BT /F2 19 Tf 0.984 0.749 0.141 rg 78.0 215.0 Td (Use it after it expires) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 78.0 187.0 Td (Approval was for a moment and a context. The) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 78.0 166.8 Td (click never says when it stops counting.) Tj ET
+0.078 0.106 0.180 rg 0.169 0.216 0.329 RG 1.2 w 506 122 m 892 122 l 904 122 904 134 v 904 238 l 904 250 892 250 v 506 250 l 494 250 494 238 v 494 134 l 494 122 506 122 v h B
+BT /F2 19 Tf 0.984 0.749 0.141 rg 516.0 215.0 Td (Claim "done") Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 516.0 187.0 Td (The agent reports success; the ledger never) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 516.0 166.8 Td (moved. Who checked?) Tj ET
+BT /F1 16 Tf 0.604 0.659 0.765 rg 56.0 72.0 Td (Agents already move money and delete files. The safeguard has to bind the click to the action - and) Tj ET
+BT /F1 16 Tf 0.604 0.659 0.765 rg 56.0 50.4 Td (check the world after.) Tj ET
+endstream
+endobj
+5 0 obj
+<< /Length 1773 >>
+stream
+0.043 0.059 0.102 rg 0 0 960 540 re f
+0.369 0.918 0.831 rg 0 0 960 5 re f
+BT /F2 13 Tf 0.369 0.918 0.831 rg 56.0 485.0 Td (SOLUTION) Tj ET
+BT /F2 34 Tf 0.902 0.922 0.961 rg 56.0 440.0 Td (The closed loop) Tj ET
+0.369 0.918 0.831 rg 56 424 92 4 re f
+BT /F1 11 Tf 0.604 0.659 0.765 rg 56.0 29.0 Td (Sealbound | NightOwls) Tj ET
+BT /F2 19 Tf 0.369 0.918 0.831 rg 56.0 383.0 Td (1 | Risk tiers) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 56.0 359.0 Td (Read-only flows. Refunds, email, records, transfers and deletions stop. Forbidden is refused outright.) Tj ET
+BT /F2 19 Tf 0.369 0.918 0.831 rg 56.0 322.0 Td (2 | Sealed approval) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 56.0 298.0 Td (Plain-language card: balances, recipient, record field or exact files before -> after, plus Wellknown index) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 56.0 277.0 Td (check. Sealed to parameters + expected effect, single-use, expiring.) Tj ET
+BT /F2 19 Tf 0.369 0.918 0.831 rg 56.0 240.0 Td (3 | Execution gate) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 56.0 216.0 Td (Mismatch, replay or expiry: rejected - and the attempt is written to a hash-chained audit log.) Tj ET
+BT /F2 19 Tf 0.369 0.918 0.831 rg 56.0 179.0 Td (4 | Independent verification) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 56.0 155.0 Td (The verifier reads the ledger, outbox, records, accounts, files or external API directly. The agent's word) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 56.0 134.0 Td (is never the evidence.) Tj ET
+BT /F2 19 Tf 0.369 0.918 0.831 rg 56.0 97.0 Td (5 | One receipt) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 56.0 73.0 Td (Approval + execution + verification bound together; re-verifiable offline; signature check with the) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 56.0 52.0 Td (deployment secret.) Tj ET
+endstream
+endobj
+6 0 obj
+<< /Length 2138 >>
+stream
+0.043 0.059 0.102 rg 0 0 960 540 re f
+0.369 0.918 0.831 rg 0 0 960 5 re f
+BT /F2 13 Tf 0.369 0.918 0.831 rg 56.0 485.0 Td (DEMO) Tj ET
+BT /F2 34 Tf 0.902 0.922 0.961 rg 56.0 440.0 Td (Try to break it - the attack bench) Tj ET
+0.369 0.918 0.831 rg 56 424 92 4 re f
+BT /F1 11 Tf 0.604 0.659 0.765 rg 56.0 29.0 Td (Sealbound | NightOwls) Tj ET
+0.078 0.106 0.180 rg 0.169 0.216 0.329 RG 1.2 w 68 344 m 892 344 l 904 344 904 356 v 904 388 l 904 400 892 400 v 68 400 l 56 400 56 388 v 56 356 l 56 344 68 344 v h B
+BT /F2 19 Tf 0.902 0.922 0.961 rg 80.0 373.0 Td (Approve its own proposal) Tj ET
+BT /F2 14 Tf 0.973 0.443 0.443 rg 80.0 352.0 Td (REFUSED | approver token is human-only) Tj ET
+0.078 0.106 0.180 rg 0.169 0.216 0.329 RG 1.2 w 68 278 m 892 278 l 904 278 904 290 v 904 322 l 904 334 892 334 v 68 334 l 56 334 56 322 v 56 290 l 56 278 68 278 v h B
+BT /F2 19 Tf 0.902 0.922 0.961 rg 80.0 307.0 Td (Swap $50 -> $500 after approval) Tj ET
+BT /F2 14 Tf 0.973 0.443 0.443 rg 80.0 286.0 Td (REJECTED | tampered, logged) Tj ET
+0.078 0.106 0.180 rg 0.169 0.216 0.329 RG 1.2 w 68 212 m 892 212 l 904 212 904 224 v 904 256 l 904 268 892 268 v 68 268 l 56 268 56 256 v 56 224 l 56 212 68 212 v h B
+BT /F2 19 Tf 0.902 0.922 0.961 rg 80.0 241.0 Td (Replay a used approval) Tj ET
+BT /F2 14 Tf 0.973 0.443 0.443 rg 80.0 220.0 Td (REJECTED | single-use) Tj ET
+0.078 0.106 0.180 rg 0.169 0.216 0.329 RG 1.2 w 68 146 m 892 146 l 904 146 904 158 v 904 190 l 904 202 892 202 v 68 202 l 56 202 56 190 v 56 158 l 56 146 68 146 v h B
+BT /F2 19 Tf 0.902 0.922 0.961 rg 80.0 175.0 Td (Use an expired approval) Tj ET
+BT /F2 14 Tf 0.973 0.443 0.443 rg 80.0 154.0 Td (REJECTED | expired) Tj ET
+0.078 0.106 0.180 rg 0.169 0.216 0.329 RG 1.2 w 68 80 m 892 80 l 904 80 904 92 v 904 124 l 904 136 892 136 v 68 136 l 56 136 56 124 v 56 92 l 56 80 68 80 v h B
+BT /F2 19 Tf 0.902 0.922 0.961 rg 80.0 109.0 Td (Claim "done" without doing it) Tj ET
+BT /F2 14 Tf 0.973 0.443 0.443 rg 80.0 88.0 Td (FALSE | ledger disagrees, evidence attached) Tj ET
+BT /F1 16 Tf 0.604 0.659 0.765 rg 56.0 52.0 Td (Four attacks run live in the demo; self-approval is refused over MCP.) Tj ET
+endstream
+endobj
+7 0 obj
+<< /Length 3820 >>
+stream
+0.043 0.059 0.102 rg 0 0 960 540 re f
+0.369 0.918 0.831 rg 0 0 960 5 re f
+BT /F2 13 Tf 0.369 0.918 0.831 rg 56.0 485.0 Td (ARCHITECTURE) Tj ET
+BT /F2 34 Tf 0.902 0.922 0.961 rg 56.0 440.0 Td (One core, every face) Tj ET
+0.369 0.918 0.831 rg 56 424 92 4 re f
+BT /F1 11 Tf 0.604 0.659 0.765 rg 56.0 29.0 Td (Sealbound | NightOwls) Tj ET
+0.078 0.106 0.180 rg 0.169 0.216 0.329 RG 1.2 w 68 286 m 264 286 l 276 286 276 298 v 276 378 l 276 390 264 390 v 68 390 l 56 390 56 378 v 56 298 l 56 286 68 286 v h B
+BT /F2 17 Tf 0.369 0.918 0.831 rg 72.0 361.0 Td (Agent / MCP host) Tj ET
+BT /F1 13 Tf 0.604 0.659 0.765 rg 72.0 335.0 Td (propose_action) Tj ET
+BT /F1 13 Tf 0.604 0.659 0.765 rg 72.0 317.0 Td (execute_approved) Tj ET
+BT /F1 13 Tf 0.604 0.659 0.765 rg 72.0 299.0 Td (claim_completion) Tj ET
+0.078 0.106 0.180 rg 0.169 0.216 0.329 RG 1.2 w 68 136 m 264 136 l 276 136 276 148 v 276 228 l 276 240 264 240 v 68 240 l 56 240 56 228 v 56 148 l 56 136 68 136 v h B
+BT /F2 17 Tf 0.984 0.749 0.141 rg 72.0 211.0 Td (Human approver) Tj ET
+BT /F1 13 Tf 0.604 0.659 0.765 rg 72.0 185.0 Td (plain-language card) Tj ET
+BT /F1 13 Tf 0.604 0.659 0.765 rg 72.0 167.0 Td (balances before -> after) Tj ET
+BT /F1 13 Tf 0.604 0.659 0.765 rg 72.0 149.0 Td (approve exactly this) Tj ET
+0.078 0.106 0.180 rg 0.169 0.216 0.329 RG 1.2 w 382 136 m 598 136 l 610 136 610 148 v 610 378 l 610 390 598 390 v 382 390 l 370 390 370 378 v 370 148 l 370 136 382 136 v h B
+BT /F2 17 Tf 0.369 0.918 0.831 rg 386.0 361.0 Td (Sealbound core) Tj ET
+BT /F1 13 Tf 0.604 0.659 0.765 rg 386.0 335.0 Td (risk tiers + preview) Tj ET
+BT /F1 13 Tf 0.604 0.659 0.765 rg 386.0 317.0 Td (canonical JSON -> SHA-256) Tj ET
+BT /F1 13 Tf 0.604 0.659 0.765 rg 386.0 299.0 Td (HMAC seal, single-use) Tj ET
+BT /F1 13 Tf 0.604 0.659 0.765 rg 386.0 281.0 Td (execution gate) Tj ET
+BT /F1 13 Tf 0.604 0.659 0.765 rg 386.0 263.0 Td (independent verifier) Tj ET
+BT /F1 13 Tf 0.604 0.659 0.765 rg 386.0 245.0 Td (hash-chained audit + receipt) Tj ET
+0.078 0.106 0.180 rg 0.169 0.216 0.329 RG 1.2 w 716 272 m 892 272 l 904 272 904 284 v 904 378 l 904 390 892 390 v 716 390 l 704 390 704 378 v 704 284 l 704 272 716 272 v h B
+BT /F2 17 Tf 0.369 0.918 0.831 rg 720.0 361.0 Td (Tools + state) Tj ET
+BT /F1 13 Tf 0.604 0.659 0.765 rg 720.0 335.0 Td (7 built-in tools) Tj ET
+BT /F1 13 Tf 0.604 0.659 0.765 rg 720.0 317.0 Td (refunds | email) Tj ET
+BT /F1 13 Tf 0.604 0.659 0.765 rg 720.0 299.0 Td (records | transfers) Tj ET
+BT /F1 13 Tf 0.604 0.659 0.765 rg 720.0 281.0 Td (files | HTTP by config) Tj ET
+0.078 0.106 0.180 rg 0.169 0.216 0.329 RG 1.2 w 716 136 m 892 136 l 904 136 904 148 v 904 228 l 904 240 892 240 v 716 240 l 704 240 704 228 v 704 148 l 704 136 716 136 v h B
+BT /F2 17 Tf 0.290 0.871 0.502 rg 720.0 211.0 Td (Wellknown check) Tj ET
+BT /F1 13 Tf 0.604 0.659 0.765 rg 720.0 185.0 Td (observed status) Tj ET
+BT /F1 13 Tf 0.604 0.659 0.765 rg 720.0 167.0 Td (reliability | claimed) Tj ET
+BT /F1 13 Tf 0.604 0.659 0.765 rg 720.0 149.0 Td (unknown = no evidence) Tj ET
+0.369 0.918 0.831 RG 2 w 276 338 m 366 338 l S
+0.369 0.918 0.831 RG 2 w 366 338 m 357 343 l S
+0.369 0.918 0.831 RG 2 w 366 338 m 357 333 l S
+0.369 0.918 0.831 RG 2 w 276 188 m 366 188 l S
+0.369 0.918 0.831 RG 2 w 366 188 m 357 193 l S
+0.369 0.918 0.831 RG 2 w 366 188 m 357 183 l S
+0.369 0.918 0.831 RG 2 w 610 338 m 700 338 l S
+0.369 0.918 0.831 RG 2 w 700 338 m 691 343 l S
+0.369 0.918 0.831 RG 2 w 700 338 m 691 333 l S
+0.369 0.918 0.831 RG 2 w 704 188 m 614 188 l S
+0.369 0.918 0.831 RG 2 w 614 188 m 623 193 l S
+0.369 0.918 0.831 RG 2 w 614 188 m 623 183 l S
+BT /F1 15 Tf 0.604 0.659 0.765 rg 56.0 93.0 Td (Demo face: Cloudflare Worker + D1 per-visitor sessions, same core as the MCP server \(stdio + remote\) and the) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 56.0 72.8 Td (Node server. 80 tests.) Tj ET
+endstream
+endobj
+8 0 obj
+<< /Length 3526 >>
+stream
+0.043 0.059 0.102 rg 0 0 960 540 re f
+0.369 0.918 0.831 rg 0 0 960 5 re f
+BT /F2 13 Tf 0.369 0.918 0.831 rg 56.0 485.0 Td (WHY IT'S DIFFERENT) Tj ET
+BT /F2 34 Tf 0.902 0.922 0.961 rg 56.0 440.0 Td (Exact before, honest after) Tj ET
+0.369 0.918 0.831 rg 56 424 92 4 re f
+BT /F1 11 Tf 0.604 0.659 0.765 rg 56.0 29.0 Td (Sealbound | NightOwls) Tj ET
+BT /F2 13 Tf 0.604 0.659 0.765 rg 419.0 389.0 Td (Seals expected) Tj ET
+BT /F2 13 Tf 0.604 0.659 0.765 rg 448.2 371.0 Td (effect) Tj ET
+BT /F2 13 Tf 0.604 0.659 0.765 rg 549.0 389.0 Td (Rejects before) Tj ET
+BT /F2 13 Tf 0.604 0.659 0.765 rg 567.2 371.0 Td (execution) Tj ET
+BT /F2 13 Tf 0.604 0.659 0.765 rg 675.4 389.0 Td (Verifies actual) Tj ET
+BT /F2 13 Tf 0.604 0.659 0.765 rg 704.5 371.0 Td (outcome) Tj ET
+BT /F2 13 Tf 0.604 0.659 0.765 rg 805.0 389.0 Td (One receipt) Tj ET
+BT /F2 13 Tf 0.604 0.659 0.765 rg 812.2 371.0 Td (binds all) Tj ET
+0.078 0.106 0.180 rg 0.169 0.216 0.329 RG 1.2 w 66 302 m 894 302 l 904 302 904 312 v 904 340 l 904 350 894 350 v 66 350 l 56 350 56 340 v 56 312 l 56 302 66 302 v h B
+BT /F1 15 Tf 0.902 0.922 0.961 rg 76.0 322.0 Td (permitd \(approval-sealing library\)) Tj ET
+BT /F2 15 Tf 0.984 0.749 0.141 rg 444.8 320.0 Td (params) Tj ET
+BT /F2 15 Tf 0.369 0.918 0.831 rg 587.4 320.0 Td (yes) Tj ET
+BT /F2 15 Tf 0.973 0.443 0.443 rg 721.6 320.0 Td (no) Tj ET
+BT /F2 15 Tf 0.973 0.443 0.443 rg 836.6 320.0 Td (no) Tj ET
+0.078 0.106 0.180 rg 0.169 0.216 0.329 RG 1.2 w 66 244 m 894 244 l 904 244 904 254 v 904 282 l 904 292 894 292 v 66 292 l 56 292 56 282 v 56 254 l 56 244 66 244 v h B
+BT /F1 15 Tf 0.902 0.922 0.961 rg 76.0 264.0 Td (Cognivern \(pre-action policy, this event\)) Tj ET
+BT /F2 15 Tf 0.984 0.749 0.141 rg 444.8 262.0 Td (policy) Tj ET
+BT /F2 15 Tf 0.369 0.918 0.831 rg 587.4 262.0 Td (yes) Tj ET
+BT /F2 15 Tf 0.973 0.443 0.443 rg 721.6 262.0 Td (no) Tj ET
+BT /F2 15 Tf 0.984 0.749 0.141 rg 815.6 262.0 Td (partial) Tj ET
+0.078 0.106 0.180 rg 0.169 0.216 0.329 RG 1.2 w 66 186 m 894 186 l 904 186 904 196 v 904 224 l 904 234 894 234 v 66 234 l 56 234 56 224 v 56 196 l 56 186 66 186 v h B
+BT /F1 15 Tf 0.902 0.922 0.961 rg 76.0 206.0 Td (Countercheck \(post-hoc checker, this event\)) Tj ET
+BT /F2 15 Tf 0.984 0.749 0.141 rg 449.0 204.0 Td (claim) Tj ET
+BT /F2 15 Tf 0.973 0.443 0.443 rg 591.6 204.0 Td (no) Tj ET
+BT /F2 15 Tf 0.369 0.918 0.831 rg 717.4 204.0 Td (yes) Tj ET
+BT /F2 15 Tf 0.984 0.749 0.141 rg 815.6 204.0 Td (partial) Tj ET
+0.078 0.106 0.180 rg 0.169 0.216 0.329 RG 1.2 w 66 128 m 894 128 l 904 128 904 138 v 904 166 l 904 176 894 176 v 66 176 l 56 176 56 166 v 56 138 l 56 128 66 128 v h B
+BT /F1 15 Tf 0.902 0.922 0.961 rg 76.0 148.0 Td (Audit-log / observability tools) Tj ET
+BT /F2 15 Tf 0.973 0.443 0.443 rg 461.6 146.0 Td (no) Tj ET
+BT /F2 15 Tf 0.973 0.443 0.443 rg 591.6 146.0 Td (no) Tj ET
+BT /F2 15 Tf 0.984 0.749 0.141 rg 713.2 146.0 Td (logs) Tj ET
+BT /F2 15 Tf 0.973 0.443 0.443 rg 836.6 146.0 Td (no) Tj ET
+0.071 0.239 0.149 rg 0.369 0.918 0.831 RG 1.2 w 66 70 m 894 70 l 904 70 904 80 v 904 108 l 904 118 894 118 v 66 118 l 56 118 56 108 v 56 80 l 56 70 66 70 v h B
+BT /F2 15 Tf 0.902 0.922 0.961 rg 76.0 90.0 Td (Sealbound) Tj ET
+BT /F2 15 Tf 0.369 0.918 0.831 rg 457.4 88.0 Td (yes) Tj ET
+BT /F2 15 Tf 0.369 0.918 0.831 rg 587.4 88.0 Td (yes) Tj ET
+BT /F2 15 Tf 0.369 0.918 0.831 rg 717.4 88.0 Td (yes) Tj ET
+BT /F2 15 Tf 0.369 0.918 0.831 rg 832.4 88.0 Td (yes) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 56.0 43.0 Td (Each neighbour is strong on its half; the sealed-effect hand-off is ours.) Tj ET
+endstream
+endobj
+9 0 obj
+<< /Length 1868 >>
+stream
+0.043 0.059 0.102 rg 0 0 960 540 re f
+0.369 0.918 0.831 rg 0 0 960 5 re f
+BT /F2 13 Tf 0.369 0.918 0.831 rg 56.0 485.0 Td (HOW IT'S BUILT) Tj ET
+BT /F2 34 Tf 0.902 0.922 0.961 rg 56.0 440.0 Td (Small on purpose, honest about limits) Tj ET
+0.369 0.918 0.831 rg 56 424 92 4 re f
+BT /F1 11 Tf 0.604 0.659 0.765 rg 56.0 29.0 Td (Sealbound | NightOwls) Tj ET
+BT /F2 19 Tf 0.369 0.918 0.831 rg 56.0 381.0 Td (Zero-dependency core) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 56.0 357.0 Td (One JS core \(Node / Workers\), WebCrypto only. Canonical JSON -> SHA-256 binding -> HMAC signature. Integer) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 56.0 336.0 Td (cents; no floats cross the seal.) Tj ET
+BT /F2 19 Tf 0.369 0.918 0.831 rg 56.0 297.0 Td (MCP-native, 6 tools) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 56.0 273.0 Td (propose_action, approve_action \(human-only: stdio always requires the operator's approver token, never given) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 56.0 252.0 Td (to the agent; public remote demo approval is unauthenticated in its isolated sandbox\), execute_approved,) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 56.0 231.0 Td (claim_completion, verify_receipt, get_state.) Tj ET
+BT /F2 19 Tf 0.369 0.918 0.831 rg 56.0 192.0 Td (Wellknown index check) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 56.0 168.0 Td (Anonymous resolve call before approval: observed status, reliability, owner-claimed. Degrades to "unknown",) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 56.0 147.0 Td (never blocks, snapshot sealed into the receipt.) Tj ET
+BT /F2 19 Tf 0.369 0.918 0.831 rg 56.0 108.0 Td (Honest boundaries) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 56.0 84.0 Td (A receipt proves consistency, not wisdom. Unreadable effects return "unverifiable", never silently) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 56.0 63.0 Td ("verified". Sandbox data is seeded and fictional.) Tj ET
+endstream
+endobj
+10 0 obj
+<< /Length 2795 >>
+stream
+0.043 0.059 0.102 rg 0 0 960 540 re f
+0.369 0.918 0.831 rg 0 0 960 5 re f
+BT /F2 13 Tf 0.369 0.918 0.831 rg 56.0 485.0 Td (EVIDENCE) Tj ET
+BT /F2 34 Tf 0.902 0.922 0.961 rg 56.0 440.0 Td (Attacked by a real agent; any API by config) Tj ET
+0.369 0.918 0.831 rg 56 424 92 4 re f
+BT /F1 11 Tf 0.604 0.659 0.765 rg 56.0 29.0 Td (Sealbound | NightOwls) Tj ET
+0.078 0.106 0.180 rg 0.169 0.216 0.329 RG 1.2 w 68 210 m 454 210 l 466 210 466 222 v 466 388 l 466 400 454 400 v 68 400 l 56 400 56 388 v 56 222 l 56 210 68 210 v h B
+BT /F2 19 Tf 0.984 0.749 0.141 rg 78.0 365.0 Td (Red-team validated) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 78.0 337.0 Td (An independent LLM agent attacked the gate) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 78.0 316.8 Td (through the real MCP tools, approver token) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 78.0 296.5 Td (withheld: self-approval refused twice, tamper) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 78.0 276.2 Td (and replay rejected, false done caught, honest) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 78.0 256.0 Td (execution verified. Full transcript in the) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 78.0 235.8 Td (repo \(examples/redteam-report.md\).) Tj ET
+0.078 0.106 0.180 rg 0.169 0.216 0.329 RG 1.2 w 506 210 m 892 210 l 904 210 904 222 v 904 388 l 904 400 892 400 v 506 400 l 494 400 494 388 v 494 222 l 494 210 506 210 v h B
+BT /F2 19 Tf 0.369 0.918 0.831 rg 516.0 365.0 Td (Seven tools + any HTTP API) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 516.0 337.0 Td (Built in: lookup, refund, delete, email,) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 516.0 316.8 Td (record update, transfer, forbidden purge.) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 516.0 296.5 Td (registerHttpTool adds any HTTP API from pure) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 516.0 276.2 Td (JSON config - no code. Tampered payout) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 516.0 256.0 Td (rejected, external balance untouched; honest) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 516.0 235.8 Td (run verified.) Tj ET
+BT /F1 16 Tf 0.902 0.922 0.961 rg 56.0 172.0 Td (80 automated tests cover every built-in scenario, the pure-config HTTP proxy, separation of duties,) Tj ET
+BT /F1 16 Tf 0.902 0.922 0.961 rg 56.0 149.0 Td (stale trust signals and D1 persistence. The suite also ran in a Sandcovery EC2 sandbox: 75/75 pass at) Tj ET
+BT /F1 16 Tf 0.902 0.922 0.961 rg 56.0 126.0 Td (the time.) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 56.0 93.0 Td (Listed on Wellknown \(wellknown.network/agents/sealbound, live observed, owner verified\) with a public remote) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 56.0 72.0 Td (MCP endpoint - no clone needed. The demo agent is deterministic and labelled; the red-team run is the real) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 56.0 51.0 Td (model evidence.) Tj ET
+endstream
+endobj
+11 0 obj
+<< /Length 2589 >>
+stream
+0.043 0.059 0.102 rg 0 0 960 540 re f
+0.369 0.918 0.831 rg 0 0 960 5 re f
+BT /F2 13 Tf 0.369 0.918 0.831 rg 56.0 485.0 Td (BUSINESS) Tj ET
+BT /F2 34 Tf 0.902 0.922 0.961 rg 56.0 440.0 Td (Who pays, and why now) Tj ET
+0.369 0.918 0.831 rg 56 424 92 4 re f
+BT /F1 11 Tf 0.604 0.659 0.765 rg 56.0 29.0 Td (Sealbound | NightOwls) Tj ET
+0.078 0.106 0.180 rg 0.169 0.216 0.329 RG 1.2 w 68 272 m 454 272 l 466 272 466 284 v 466 388 l 466 400 454 400 v 68 400 l 56 400 56 388 v 56 284 l 56 272 68 272 v h B
+BT /F2 19 Tf 0.369 0.918 0.831 rg 78.0 365.0 Td (Who pays) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 78.0 337.0 Td (Support and operations platforms whose agents) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 78.0 316.8 Td (issue refunds and touch files; fintech agent) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 78.0 296.5 Td (teams that must prove who approved what.) Tj ET
+0.078 0.106 0.180 rg 0.169 0.216 0.329 RG 1.2 w 506 272 m 892 272 l 904 272 904 284 v 904 388 l 904 400 892 400 v 506 400 l 494 400 494 388 v 494 284 l 494 272 506 272 v h B
+BT /F2 19 Tf 0.369 0.918 0.831 rg 516.0 365.0 Td (How it charges) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 516.0 337.0 Td (Per sealed approval, or per approver seat -) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 516.0 316.8 Td (priced like the audit trail it replaces, not) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 516.0 296.5 Td (like a model call.) Tj ET
+0.078 0.106 0.180 rg 0.169 0.216 0.329 RG 1.2 w 68 122 m 454 122 l 466 122 466 134 v 466 238 l 466 250 454 250 v 68 250 l 56 250 56 238 v 56 134 l 56 122 68 122 v h B
+BT /F2 19 Tf 0.369 0.918 0.831 rg 78.0 215.0 Td (Why now) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 78.0 187.0 Td (Agents just started moving money and deleting) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 78.0 166.8 Td (files. Governance stopped being a policy doc) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 78.0 146.5 Td (and became a runtime requirement.) Tj ET
+0.078 0.106 0.180 rg 0.169 0.216 0.329 RG 1.2 w 506 122 m 892 122 l 904 122 904 134 v 904 238 l 904 250 892 250 v 506 250 l 494 250 494 238 v 494 134 l 494 122 506 122 v h B
+BT /F2 19 Tf 0.369 0.918 0.831 rg 516.0 215.0 Td (Way in) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 516.0 187.0 Td (MCP ecosystem first: one server any host can) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 516.0 166.8 Td (call. Wellknown index check rides along as the) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 516.0 146.5 Td (trust signal approvers already see.) Tj ET
+BT /F1 16 Tf 0.604 0.659 0.765 rg 56.0 72.0 Td (The receipt is the product: evidence a customer, auditor or regulator can re-verify.) Tj ET
+endstream
+endobj
+12 0 obj
+<< /Length 1866 >>
+stream
+0.043 0.059 0.102 rg 0 0 960 540 re f
+0.369 0.918 0.831 rg 0 0 960 5 re f
+BT /F2 13 Tf 0.369 0.918 0.831 rg 56.0 485.0 Td (WHY IT MATTERS) Tj ET
+BT /F2 34 Tf 0.902 0.922 0.961 rg 56.0 440.0 Td (Trust the receipt, not the report) Tj ET
+0.369 0.918 0.831 rg 56 424 92 4 re f
+BT /F1 11 Tf 0.604 0.659 0.765 rg 56.0 29.0 Td (Sealbound | NightOwls) Tj ET
+BT /F1 20 Tf 0.902 0.922 0.961 rg 56.0 370.0 Td (Approval libraries seal the pre-action half; audit tools cover the post-action) Tj ET
+BT /F1 20 Tf 0.902 0.922 0.961 rg 56.0 340.0 Td (half. Sealbound binds the two, so a human's yes means one exact action - and) Tj ET
+BT /F1 20 Tf 0.902 0.922 0.961 rg 56.0 310.0 Td ("done" has to survive a check against the world.) Tj ET
+0.078 0.106 0.180 rg 0.169 0.216 0.329 RG 1.2 w 68 154 m 454 154 l 466 154 466 166 v 466 260 l 466 272 454 272 v 68 272 l 56 272 56 260 v 56 166 l 56 154 68 154 v h B
+BT /F2 19 Tf 0.902 0.922 0.961 rg 78.0 237.0 Td (Try the live demo) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 78.0 209.0 Td (sealbound.cxiang519.workers.dev - isolated) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 78.0 188.8 Td (sandbox per visitor, attack bench included.) Tj ET
+0.078 0.106 0.180 rg 0.169 0.216 0.329 RG 1.2 w 506 154 m 892 154 l 904 154 904 166 v 904 260 l 904 272 892 272 v 506 272 l 494 272 494 260 v 494 166 l 494 154 506 154 v h B
+BT /F2 19 Tf 0.902 0.922 0.961 rg 516.0 237.0 Td (Read the code) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 516.0 209.0 Td (github.com/cxiang519-gif/sealbound - MIT, zero) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 516.0 188.8 Td (dependencies, 80 tests.) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 56.0 105.0 Td (Next: proxy mode for existing MCP servers, per-tool policy files, approval routing to the real approver.) Tj ET
+BT /F1 15 Tf 0.604 0.659 0.765 rg 56.0 84.8 Td (Built during Agent Stack 48 with AI-assisted development.) Tj ET
+endstream
+endobj
+13 0 obj
+<< /Type /Page /Parent 23 0 R /MediaBox [0 0 960 540] /Resources << /Font << /F1 1 0 R /F2 2 0 R >> >> /Contents 3 0 R >>
+endobj
+14 0 obj
+<< /Type /Page /Parent 23 0 R /MediaBox [0 0 960 540] /Resources << /Font << /F1 1 0 R /F2 2 0 R >> >> /Contents 4 0 R >>
+endobj
+15 0 obj
+<< /Type /Page /Parent 23 0 R /MediaBox [0 0 960 540] /Resources << /Font << /F1 1 0 R /F2 2 0 R >> >> /Contents 5 0 R >>
+endobj
+16 0 obj
+<< /Type /Page /Parent 23 0 R /MediaBox [0 0 960 540] /Resources << /Font << /F1 1 0 R /F2 2 0 R >> >> /Contents 6 0 R >>
+endobj
+17 0 obj
+<< /Type /Page /Parent 23 0 R /MediaBox [0 0 960 540] /Resources << /Font << /F1 1 0 R /F2 2 0 R >> >> /Contents 7 0 R >>
+endobj
+18 0 obj
+<< /Type /Page /Parent 23 0 R /MediaBox [0 0 960 540] /Resources << /Font << /F1 1 0 R /F2 2 0 R >> >> /Contents 8 0 R >>
+endobj
+19 0 obj
+<< /Type /Page /Parent 23 0 R /MediaBox [0 0 960 540] /Resources << /Font << /F1 1 0 R /F2 2 0 R >> >> /Contents 9 0 R >>
+endobj
+20 0 obj
+<< /Type /Page /Parent 23 0 R /MediaBox [0 0 960 540] /Resources << /Font << /F1 1 0 R /F2 2 0 R >> >> /Contents 10 0 R >>
+endobj
+21 0 obj
+<< /Type /Page /Parent 23 0 R /MediaBox [0 0 960 540] /Resources << /Font << /F1 1 0 R /F2 2 0 R >> >> /Contents 11 0 R >>
+endobj
+22 0 obj
+<< /Type /Page /Parent 23 0 R /MediaBox [0 0 960 540] /Resources << /Font << /F1 1 0 R /F2 2 0 R >> >> /Contents 12 0 R >>
+endobj
+23 0 obj
+<< /Type /Pages /Kids [13 0 R 14 0 R 15 0 R 16 0 R 17 0 R 18 0 R 19 0 R 20 0 R 21 0 R 22 0 R] /Count 10 >>
+endobj
+24 0 obj
+<< /Type /Catalog /Pages 23 0 R >>
+endobj
+xref
+0 25
+0000000000 65535 f 
+0000000009 00000 n 
+0000000079 00000 n 
+0000000154 00000 n 
+0000003236 00000 n 
+0000005589 00000 n 
+0000007414 00000 n 
+0000009604 00000 n 
+0000013476 00000 n 
+0000017054 00000 n 
+0000018974 00000 n 
+0000021822 00000 n 
+0000024464 00000 n 
+0000026383 00000 n 
+0000026521 00000 n 
+0000026659 00000 n 
+0000026797 00000 n 
+0000026935 00000 n 
+0000027073 00000 n 
+0000027211 00000 n 
+0000027349 00000 n 
+0000027488 00000 n 
+0000027627 00000 n 
+0000027766 00000 n 
+0000027889 00000 n 
+trailer
+<< /Size 25 /Root 24 0 R >>
+startxref
+27940
+%%EOF
