@@ -1,0 +1,57 @@
+{
+ "note": "Sandcovery EC2 sandbox run of the Sealbound test suite, 2026-12-12. 75/75 pass at the time; suite has since grown to 80. api_key_id removed.",
+ "records": [
+  {
+   "create_status": 201,
+   "created": {
+    "attempts": [
+     {
+      "duration_ms": 31585,
+      "failure": null,
+      "provider": "ec2",
+      "started_at": "2026-12-12T06:43:55.973Z"
+     }
+    ],
+    "cost": {
+     "estimated_micro_usd": 652,
+     "hourly_micro_usd": 39098,
+     "rate_card_version": "2026-12-03"
+    },
+    "created_at": "2026-12-12T06:43:55.183Z",
+    "disk_mib": null,
+    "egress": {
+     "mode": "allow_all"
+    },
+    "end_reason": null,
+    "ended_at": null,
+    "expires_at": "2026-12-12T06:53:55.183Z",
+    "gpu": null,
+    "id": "sbx_01a268fe-6e89-77fa-8bbe-4a0187bd0a81",
+    "idle_timeout_seconds": null,
+    "image": null,
+    "memory_mib": 4096,
+    "ports": [],
+    "provider": "ec2",
+    "region": null,
+    "slug": "ec2/2x4",
+    "started_at": "2026-12-12T06:43:57.000Z",
+    "status": "running",
+    "ttl_seconds": 600,
+    "vcpu": 2
+   }
+  },
+  {
+   "exec_status": 200,
+   "sandbox_id": "sbx_01a268fe-6e89-77fa-8bbe-4a0187bd0a81",
+   "result": {
+    "duration_ms": 9076,
+    "exit_code": 0,
+    "stderr": "",
+    "stdout": "v24.11.0\n\u2139 tests 75\n\u2139 suites 0\n\u2139 pass 75\n\u2139 fail 0\n\u2139 cancelled 0\n\u2139 skipped 0\n\u2139 todo 0\n\u2139 duration_ms 1891.959826\n"
+   }
+  },
+  {
+   "delete_status": 200
+  }
+ ]
+}

@@ -47,6 +47,18 @@ test("wellknown: HTTP error and empty results degrade to unknown", async () => {
   assert.equal(extractSignal({ candidates: [{ handle: "h" }] }, "x", "t").status, "unknown");
 });
 
+test("wellknown: live without reliability data downgrades to unknown", async () => {
+  const signal = await fetchTrustSignal({
+    need: "payments refunds billing",
+    fetchImpl: okJson({
+      candidates: [{ handle: "unrelated-tool", observed: { status: "live" } }],
+    }),
+  });
+  assert.equal(signal.status, "unknown");
+  assert.equal(signal.handle, null);
+  assert.match(signal.detail, /no reliability data/);
+});
+
 test("wellknown: timeout degrades to unknown", async () => {
   const signal = await fetchTrustSignal({
     need: "x",

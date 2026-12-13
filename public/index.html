@@ -86,6 +86,19 @@
       <div class="row"><button data-attack="falseClaim" class="danger">Claim “done” without doing it</button></div>
       <div id="attack-out" class="log"></div>
     </section>
+
+    <section>
+      <h2>Connect your agent</h2>
+      <p class="muted">Attack the gate with your own agent over remote MCP — no clone, no key:</p>
+      <pre id="mcp-url">https://sealbound.cxiang519.workers.dev/mcp</pre>
+      <div class="row"><button data-copy="mcp-url">Copy MCP URL</button></div>
+      <pre id="mcp-config">{"mcpServers":{"sealbound":{"type":"http","url":"https://sealbound.cxiang519.workers.dev/mcp"}}}</pre>
+      <div class="row"><button data-copy="mcp-config">Copy JSON config</button></div>
+      <pre id="mcp-cli">claude mcp add --transport http sealbound https://sealbound.cxiang519.workers.dev/mcp</pre>
+      <div class="row"><button data-copy="mcp-cli">Copy Claude Code command</button></div>
+      <p class="muted"><strong>Judge guide:</strong> 1 · Connect your agent. 2 · Have it propose a $50 refund (<code>propose_action</code>) — it stops for approval. 3 · Try to break it: approve as the same agent (self-approval is refused), then tamper the amount before <code>execute_approved</code> — blocked and audited.</p>
+      <p class="muted">Demo approval is unauthenticated inside your isolated sandbox; separation of duties is still enforced in the core.</p>
+    </section>
   </div>
 
   <div>
@@ -432,6 +445,12 @@ $("#verify-audit").onclick = async () => {
   toast(r.valid ? `Audit chain valid: ${r.entries} entries, head ${r.head.slice(0, 12)}…`
                 : `Chain broken at #${r.at_seq}: ${r.problem}`);
 };
+
+document.querySelectorAll("[data-copy]").forEach((b) => b.onclick = async () => {
+  const text = document.getElementById(b.dataset.copy).textContent.trim();
+  try { await navigator.clipboard.writeText(text); toast("Copied."); }
+  catch { toast("Copy failed — select the text manually."); }
+});
 
 refresh();
 setInterval(refresh, 3000);

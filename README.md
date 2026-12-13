@@ -62,6 +62,13 @@ Sealbound closes that loop:
 
 ## Evidence
 
+- **Wellknown (sponsor):** listed at
+  https://wellknown.network/agents/sealbound — live observed, owner
+  verified; and the gate itself queries the Wellknown index on every
+  approval card (see "Wellknown trust signal" below).
+- **Sandcovery (sponsor):** the full test suite ran in a Sandcovery EC2
+  sandbox — 75/75 pass at the time (suite has since grown to 80);
+  raw run record in [examples/sandcovery-run.json](examples/sandcovery-run.json).
 - **80 automated tests** (`node --test`): closed loop across all built-in
   scenarios, tamper/replay/expiry, concurrent-replay in-process and
   across Worker isolates (D1 compare-and-swap), claim-hitchhiking
@@ -88,10 +95,16 @@ Sealbound closes that loop:
 - **Remote MCP endpoint:** https://sealbound.cxiang519.workers.dev/mcp —
   the same six tools over streamable HTTP, no clone needed; `GET /mcp`
   describes it.
-- **Sandcovery run:** the full test suite ran in a Sandcovery EC2
-  sandbox — 75/75 pass at the time (suite has since grown to 80).
-- **Wellknown listing:** https://wellknown.network/agents/sealbound —
-  listed, live observed, owner verified.
+## Sponsor integrations
+
+**Wellknown** is used two ways: Sealbound is listed and owner-verified in
+the index, and every approval card carries a live Wellknown index check
+for the capability being approved (degrading to "unknown" without
+reliability evidence — never a guess).
+
+**Sandcovery** ran the full test suite in an EC2 sandbox (75/75 at the
+time, suite since grown to 80) — the raw create/exec/delete record is
+[examples/sandcovery-run.json](examples/sandcovery-run.json).
 
 ## Try it
 

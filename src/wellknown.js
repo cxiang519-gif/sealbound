@@ -92,6 +92,12 @@ export function extractSignal(data, need, checkedAt) {
   if (!status && reliability === null && claimed === null) {
     return unknown(need, "Wellknown candidate carried no observed status.", checkedAt);
   }
+  // A bare "live" with no reliability number is not evidence an approver
+  // can weigh — and naming a stranger tool on the card misleads. Downgrade
+  // to unknown (Wellknown semantics: no evidence, never a guess).
+  if (typeof reliability !== "number") {
+    return unknown(need, "Wellknown candidate carried no reliability data; not shown as a live signal.", checkedAt);
+  }
   return {
     source: "wellknown",
     status: String(status ?? "unknown").toLowerCase(),
